@@ -55,3 +55,6 @@ RELEASE_NOTES.md
 **/.snyk
 .dccache
 **/.dccache
+
+NUL
+backend/NUL

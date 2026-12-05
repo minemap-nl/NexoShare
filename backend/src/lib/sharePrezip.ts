@@ -5,6 +5,12 @@ import path from 'path';
 import { ZipArchive } from 'archiver';
 import type { Response } from 'express';
 import type { Pool } from 'pg';
+import {
+    resolveVirtualFilePath,
+    sanitizeZipEntryPath,
+    uniqueZipEntryName,
+    type FolderRow,
+} from './shareFolders';
 
 export type PrezipType = 'share' | 'reverse';
 
@@ -57,14 +63,27 @@ function tableForType(type: PrezipType): string {
 async function queryFiles(pool: Pool, type: PrezipType, id: string) {
     if (type === 'share') {
         return pool.query(
-            'SELECT id, size, storage_path, original_name, mime_type FROM files WHERE share_id = $1 ORDER BY id',
+            'SELECT id, size, storage_path, original_name, mime_type, folder_id FROM files WHERE share_id = $1 ORDER BY id',
             [id]
         );
     }
     return pool.query(
-        'SELECT id, size, storage_path, original_name, mime_type FROM files WHERE reverse_share_id = $1 ORDER BY id',
+        'SELECT id, size, storage_path, original_name, mime_type, folder_id FROM files WHERE reverse_share_id = $1 ORDER BY id',
         [id]
     );
+}
+
+async function queryShareFolders(pool: Pool, type: PrezipType, id: string): Promise<FolderRow[]> {
+    if (type !== 'share') return [];
+    try {
+        const res = await pool.query(
+            'SELECT id, parent_folder_id, name FROM share_folders WHERE share_id = $1',
+            [id]
+        );
+        return res.rows;
+    } catch {
+        return [];
+    }
 }
 
 export async function invalidatePrezip(pool: Pool, zipsDir: string, type: PrezipType, id: string): Promise<void> {
@@ -86,6 +105,16 @@ export async function buildPrezip(
     zipOptions: { zipLevel?: number; zipNoMedia?: boolean }
 ): Promise<void> {
     const table = tableForType(type);
+    let zipVersionAtStart = 0;
+    if (type === 'share') {
+        const meta = await pool
+            .query('SELECT allow_recipient_uploads, zip_version FROM shares WHERE id = $1', [id])
+            .catch(() => ({ rows: [] as any[] }));
+        if (meta.rows.length === 0) return;
+        // Blind-drop shares are never prezipped (owner download streams on the fly).
+        if (meta.rows[0].allow_recipient_uploads === true) return;
+        zipVersionAtStart = Number(meta.rows[0].zip_version) || 0;
+    }
     const filesRes = await queryFiles(pool, type, id);
     const files = filesRes.rows;
     if (files.length === 0) {
@@ -114,6 +143,7 @@ export async function buildPrezip(
 
         const totalSize = files.reduce((acc: number, f: { size: number | string }) => acc + parseInt(String(f.size), 10), 0);
         const useCompression = totalSize < 100 * 1024 * 1024;
+        const folders = await queryShareFolders(pool, type, id);
 
         await new Promise<void>((resolve, reject) => {
             const output = createWriteStream(tmpPath);
@@ -135,15 +165,10 @@ export async function buildPrezip(
                         f.mime_type?.startsWith('video') ||
                         f.mime_type?.startsWith('audio'));
                 const shouldStore = !useCompression || isMedia;
-                let entryName = f.original_name;
-                if (usedNames.has(entryName)) {
-                    let counter = 1;
-                    const ext = path.extname(entryName);
-                    const base = path.basename(entryName, ext);
-                    while (usedNames.has(`${base} (${counter})${ext}`)) counter++;
-                    entryName = `${base} (${counter})${ext}`;
-                }
-                usedNames.add(entryName);
+                const desired = sanitizeZipEntryPath(
+                    resolveVirtualFilePath(folders, f.folder_id, f.original_name)
+                ) || f.original_name;
+                const entryName = uniqueZipEntryName(usedNames, desired);
                 archive.file(f.storage_path, { name: entryName, store: shouldStore } as Parameters<ZipArchive['file']>[1]);
             }
             archive.finalize();
@@ -155,6 +180,12 @@ export async function buildPrezip(
             `UPDATE ${table} SET prezip_status = $1, prezip_manifest = $2, prezip_size = $3 WHERE id = $4`,
             ['ready', manifest, stat.size, id]
         );
+        if (type === 'share') {
+            // Only flips stale → ready when no newer mutation bumped zip_version while building.
+            await pool
+                .query(`UPDATE shares SET zip_status = 'ready' WHERE id = $1 AND zip_version = $2`, [id, zipVersionAtStart])
+                .catch(() => {});
+        }
     } catch (e) {
         console.error(`Prezip build failed (${type}/${id}):`, e);
         await pool.query(`UPDATE ${table} SET prezip_status = $1 WHERE id = $2`, ['failed', id]);

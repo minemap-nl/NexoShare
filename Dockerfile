@@ -2,13 +2,18 @@
 # STAGE 1: Frontend Bouwen
 # ---------------------------------------
 FROM oven/bun:1 AS frontend-builder
-WORKDIR /app/frontend
+WORKDIR /app
 
 RUN apt-get update \
   && apt-get upgrade -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 
+# Gedeelde Zod-schema's (frontend + backend)
+COPY shared/package.json shared/bun.lock ./shared/
+COPY shared/src ./shared/src
+
 # Kopieer package files
+WORKDIR /app/frontend
 COPY frontend/package.json frontend/bun.lock ./
 # Installeer dependencies
 RUN bun install --frozen-lockfile
@@ -27,11 +32,17 @@ WORKDIR /app/backend
 RUN apk update && apk upgrade --no-cache \
   && apk add --no-cache tzdata
 
+# Gedeelde schema's: /app/shared (backend importeert via ../../shared/src), met eigen dependencies
+COPY shared/package.json shared/bun.lock /app/shared/
+RUN cd /app/shared && bun install --frozen-lockfile --production
+COPY shared/src /app/shared/src
+
 # Kopieer backend package config + dedupe-script (nodig voor postinstall)
 COPY backend/package.json backend/bun.lock ./
 COPY backend/scripts/dedupe-peculiar.mjs ./scripts/dedupe-peculiar.mjs
 
 # Installeer productie dependencies
+# (sharp: prebuilt musl binaries via @img/sharp-linuxmusl-* optional deps; geen vips-dev nodig)
 RUN bun install --frozen-lockfile --production
 
 # Kopieer broncode (Bun voert TS direct uit, dus geen build stap nodig)

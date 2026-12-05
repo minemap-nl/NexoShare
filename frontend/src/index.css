@@ -82,36 +82,41 @@
 }
 
 @layer utilities {
-  /** Brand gradient — stops: 3% #23736B, 27% #0BA07D, 46% #14A789, 82% #047A83 */
+  /**
+   * Brand gradient. Defaults: 3% #23736B, 27% #0BA07D, 46% #14A789, 82% #047A83.
+   * Custom accent (Config > Branding) sets --brand-primary / --brand-gradient-* via applyBrandCssVariables().
+   * --brand-primary-fg is the auto-contrast text colour (black/white).
+   */
   .bg-gradient-brand {
-    background-color: #23736b;
+    background-color: var(--brand-primary, #23736b);
     background-image: linear-gradient(
       135deg,
-      #23736b 0%,
-      #23736b 3%,
-      #0ba07d 27%,
-      #14a789 46%,
-      #047a83 82%,
-      #047a83 100%
+      var(--brand-gradient-start, #23736b) 0%,
+      var(--brand-gradient-start, #23736b) 3%,
+      var(--brand-primary, #0ba07d) 27%,
+      var(--brand-gradient-mid, #14a789) 46%,
+      var(--brand-gradient-end, #047a83) 82%,
+      var(--brand-gradient-end, #047a83) 100%
     );
     background-repeat: no-repeat;
     background-size: 100% 100%;
+    color: var(--brand-primary-fg, #ffffff) !important;
   }
   .bg-gradient-brand-tr {
-    background-color: #23736b;
+    background-color: var(--brand-primary, #23736b);
     background-image: linear-gradient(
       to top right,
-      #23736b 0%,
-      #23736b 3%,
-      #0ba07d 27%,
-      #14a789 46%,
-      #047a83 82%,
-      #047a83 100%
+      var(--brand-gradient-start, #23736b) 0%,
+      var(--brand-gradient-start, #23736b) 3%,
+      var(--brand-primary, #0ba07d) 27%,
+      var(--brand-gradient-mid, #14a789) 46%,
+      var(--brand-gradient-end, #047a83) 82%,
+      var(--brand-gradient-end, #047a83) 100%
     );
     background-repeat: no-repeat;
     background-size: 100% 100%;
+    color: var(--brand-primary-fg, #ffffff) !important;
   }
-
   /* Demo: server-enforced settings — no highlighting (legacy demo UX) */
   .demo-server-locked,
   .demo-server-locked input,

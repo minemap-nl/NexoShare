@@ -22,7 +22,12 @@
     "noUnusedParameters": false,
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true,
-    "noUncheckedSideEffectImports": true
+    "noUncheckedSideEffectImports": true,
+
+    /* Shared workspace package (see also vite.config.ts alias) */
+    "paths": {
+      "@nexoshare/shared": ["../shared/src/index.ts"]
+    }
   },
   "include": ["src"]
 }

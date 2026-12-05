@@ -10,7 +10,7 @@ import {
     XCircle, FileQuestion, CloudUpload, Eye,
     Copy, Plus, AlertCircle, ArrowRight, ChevronDown, Edit,
     Mail, Type, HardDrive, Calendar, MessageSquare, Globe,
-    Sparkles, FileArchive, Contact, Lock as LockIcon
+    Sparkles, FileArchive, Contact, Lock as LockIcon, Dice5
 } from 'lucide-react';
 import axios from 'axios';
 import DOMPurify from 'dompurify';
@@ -53,6 +53,9 @@ import { ShareButton } from '../components/ui/ShareButton';
 import { Checkbox } from '../components/ui/Checkbox';
 import { Tooltip } from '../components/ui/Tooltip';
 import { ExtensionSelector } from '../components/ui/ExtensionSelector';
+import { SlugHint } from '../components/upload/SlugHint';
+import { useSlugAvailability } from '../hooks/useSlugAvailability';
+import { normalizeSlugInput, normalizeSlugWhileTyping } from '../lib/slug';
 
 
 export function ReverseView({ active }: { active: boolean }) {
@@ -74,6 +77,7 @@ export function ReverseView({ active }: { active: boolean }) {
         customSlug: ''
     });
     const [idLength, setIdLength] = useState(12);
+    const slugAvailability = useSlugAvailability(newShare.customSlug, createMode);
     const [copiedId, setCopiedId] = useState<string | null>(null);
     const [createResult, setCreateResult] = useState<{
         url: string;
@@ -119,6 +123,14 @@ export function ReverseView({ active }: { active: boolean }) {
     const generateId = async (len: number) => {
         try {
             const res = await fetch(`${API_URL}/utils/generate-id?length=${len}`, { credentials: 'include' });
+            const data = await res.json();
+            if (data.id) setNewShare(prev => ({ ...prev, customSlug: data.id }));
+        } catch (e) { console.error(e); }
+    };
+
+    const generateReadableId = async () => {
+        try {
+            const res = await fetch(`${API_URL}/utils/generate-id?style=readable`, { credentials: 'include' });
             const data = await res.json();
             if (data.id) setNewShare(prev => ({ ...prev, customSlug: data.id }));
         } catch (e) { console.error(e); }
@@ -407,18 +419,23 @@ export function ReverseView({ active }: { active: boolean }) {
                                     <div>
                                         <label className="text-xs font-bold text-neutral-500 uppercase mb-1 flex justify-between ml-1">
                                             <span>Link ID</span>
-                                            <span className="text-primary-300">{idLength} characters</span>
+                                            <span className="text-primary-300">{newShare.customSlug.length} characters</span>
                                         </label>
                                         <div className="flex gap-2 mb-2">
                                             <input
-                                                className="input-field py-2 font-mono text-center tracking-wider"
+                                                className={`input-field py-2 font-mono text-center tracking-wider ${slugAvailability.state === 'unavailable' ? 'border-red-500/60' : slugAvailability.state === 'available' ? 'border-emerald-500/50' : ''}`}
                                                 value={newShare.customSlug}
-                                                onChange={e => setNewShare({ ...newShare, customSlug: e.target.value })}
+                                                maxLength={64}
+                                                spellCheck={false}
+                                                autoCapitalize="off"
+                                                onChange={e => setNewShare({ ...newShare, customSlug: normalizeSlugWhileTyping(e.target.value) })}
+                                                onBlur={e => setNewShare(prev => ({ ...prev, customSlug: normalizeSlugInput(e.target.value) }))}
                                             />
-                                            <button onClick={() => generateId(idLength)} className="bg-neutral-800 hover:bg-neutral-700 p-2 rounded-lg text-white transition flex-shrink-0" title="Generate new ID">
-                                                <Loader2 className="w-5 h-5" />
+                                            <button type="button" onClick={() => generateReadableId()} className="bg-neutral-800 hover:bg-neutral-700 p-2 rounded-lg text-white transition flex-shrink-0" title="Generate readable link" aria-label="Generate readable link">
+                                                <Dice5 className="w-5 h-5" />
                                             </button>
                                         </div>
+                                        <SlugHint availability={slugAvailability} />
                                         <input
                                             type="range"
                                             min="8"
@@ -430,7 +447,9 @@ export function ReverseView({ active }: { active: boolean }) {
                                                 generateId(len);
                                             }}
                                             className="w-full accent-primary h-2 bg-neutral-800 rounded-lg appearance-none cursor-pointer"
+                                            aria-label="Random ID length"
                                         />
+                                        <p className="mt-1 text-xs text-neutral-500">Slider: random ID of {idLength} characters. Dice: readable link.</p>
                                     </div>
                                 </div>
 

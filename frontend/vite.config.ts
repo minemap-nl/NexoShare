@@ -1,6 +1,10 @@
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 // Dev: start de backend apart (standaard poort 3001, zie backend/src/index.ts). Zonder draaiende API
 // geeft Vite ECONNREFUSED op /api en /site.webmanifest — dat is verwacht gedrag.
@@ -11,7 +15,16 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react(), tailwindcss()],
+    resolve: {
+      alias: {
+        '@nexoshare/shared': path.resolve(__dirname, '../shared/src/index.ts'),
+      },
+    },
     server: {
+      fs: {
+        // Allow serving the sibling ../shared workspace package in dev.
+        allow: [path.resolve(__dirname, '..')],
+      },
       proxy: {
         '/api': {
           target: proxyTarget,

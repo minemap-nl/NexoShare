@@ -42,6 +42,7 @@ import {
     processHandle,
 } from '../lib';
 import type { UploadItem, FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle } from '../types/upload';
+import { contrastForeground, isValidHexColor, shadeHex } from '../lib/brandingDocument';
 import { useAppConfig } from '../context/AppConfigContext';
 import { useUI } from '../context/UIContext';
 import { GlobalStyles } from '../components/layout/GlobalStyles';
@@ -89,6 +90,12 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
     const [newUser, setNewUser] = useState({ email: '', name: '', password: '', is_admin: false });
     const [editUser, setEditUser] = useState<any>(null);
     const { notify, confirm, isConfirming, isPreviewing } = useUI();
+
+    // Accent colour (Branding): live preview + auto contrast
+    const accentIsValid = isValidHexColor(config.brandPrimary);
+    const accentPreviewBg = accentIsValid ? (config.brandPrimary as string) : '#0d9488';
+    const accentPreviewFg = contrastForeground(accentPreviewBg);
+    const accentPickerValue = accentIsValid ? shadeHex(config.brandPrimary, 0) : '#0d9488';
 
     useEscapeKey(() => setEditUser(null), !!editUser && !isConfirming && !isPreviewing);
 
@@ -438,6 +445,42 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                 </label>
                             </div>
                             {config.faviconUrl && <img src={config.faviconUrl} alt="Favicon Preview" className="mt-2 w-8 h-8 object-contain bg-neutral-800/50 p-1 rounded" />}
+                        </div>
+                        <div>
+                            <label className="label-form" htmlFor="brand-primary-hex">Accent color</label>
+                            <div className="flex items-center gap-3">
+                                <input
+                                    type="color"
+                                    aria-label="Pick accent color"
+                                    className="h-12 w-14 shrink-0 cursor-pointer rounded-lg border border-neutral-700 bg-black p-1"
+                                    value={accentPickerValue}
+                                    onChange={e => setConfig({ ...config, brandPrimary: e.target.value })}
+                                />
+                                <input
+                                    id="brand-primary-hex"
+                                    className="input-field max-w-[10rem] font-mono"
+                                    placeholder="#0d9488"
+                                    maxLength={7}
+                                    value={config.brandPrimary || ''}
+                                    onChange={e => setConfig({ ...config, brandPrimary: e.target.value.trim() })}
+                                />
+                                <div
+                                    className="flex h-12 min-w-[7rem] items-center justify-center rounded-lg px-4 text-sm font-bold shadow-lg transition-colors"
+                                    style={{ backgroundColor: accentPreviewBg, color: accentPreviewFg }}
+                                    aria-label="Accent color preview"
+                                >
+                                    Preview
+                                </div>
+                                {config.brandPrimary && (
+                                    <button type="button" onClick={() => setConfig({ ...config, brandPrimary: '' })} className="text-xs text-neutral-400 hover:text-white transition">Reset</button>
+                                )}
+                            </div>
+                            {config.brandPrimary && !accentIsValid && (
+                                <p className="mt-2 text-xs text-red-400">Use a hex color like #0d9488 or #0af.</p>
+                            )}
+                            <p className="mt-2 text-xs text-neutral-500">
+                                Used for buttons and highlights. Text color on top (black or white) is chosen automatically for contrast. Leave empty for the default teal.
+                            </p>
                         </div>
                         <div><label className="label-form">App URL</label><input className="input-field" placeholder="https://share.domain.nl" value={config.appUrl || ''} onChange={e => setConfig({ ...config, appUrl: e.target.value })} /></div>
 

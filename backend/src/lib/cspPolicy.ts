@@ -17,7 +17,44 @@ export type CspPolicyOptions = {
     oidcIssuer?: string | null;
     ssoEnabled?: boolean;
     extraConnectOrigins?: string[];
+    /**
+     * CSP frame-ancestors value: `'none'` (default), `'self'`, `*`, or space-separated https?:// origins.
+     * Pass the result of sanitizeFrameAncestors() for untrusted/config input.
+     */
+    frameAncestors?: string;
 };
+
+/**
+ * Sanitize a frame-ancestors source list (e.g. from admin config / env) for the embed route.
+ * - Splits on whitespace and/or commas.
+ * - Allows only `*`, `'self'`, and http(s) origins (optionally with a `*.` host wildcard).
+ * - Empty/unset input => `*` (embeds are meant to be framable by arbitrary sites by default).
+ * - Non-empty input where every entry is invalid => `'none'` (fail closed).
+ * - If `*` is present it wins and the result is just `*`.
+ */
+export function sanitizeFrameAncestors(raw: string | undefined | null): string {
+    if (typeof raw !== 'string' || !raw.trim()) return '*';
+    const out: string[] = [];
+    for (const token of raw.split(/[\s,]+/)) {
+        const t = token.trim();
+        if (!t) continue;
+        if (t === '*') return '*';
+        if (t === "'self'") {
+            out.push(t);
+            continue;
+        }
+        if (/^https?:\/\/\*\.[a-z0-9.-]+(:\d{1,5})?$/i.test(t)) {
+            out.push(t.toLowerCase());
+            continue;
+        }
+        if (/^https?:\/\/[^\s;'"]+$/i.test(t)) {
+            const origin = originFromBrandingUrl(t);
+            if (origin) out.push(origin);
+        }
+    }
+    const unique = [...new Set(out)];
+    return unique.length > 0 ? unique.join(' ') : "'none'";
+}
 
 /** Parse absolute http(s) URL and return origin, or null for relative/invalid/blocked schemes. */
 export function originFromBrandingUrl(url: unknown): string | null {
@@ -100,6 +137,7 @@ export function buildContentSecurityPolicy(options: CspPolicyOptions = {}): stri
         "object-src 'none'",
         "base-uri 'self'",
         "form-action 'self' https:",
+        `frame-ancestors ${options.frameAncestors?.trim() || "'none'"}`,
     ];
 
     return directives.join('; ');

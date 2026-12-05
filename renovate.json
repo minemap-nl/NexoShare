@@ -24,13 +24,6 @@
       "automergeType": "pr"
     },
     {
-      "description": "CI/Docker use bun.lock — do not maintain npm package-lock.json",
-      "matchFileNames": [
-        "**/package-lock.json"
-      ],
-      "enabled": false
-    },
-    {
       "description": "Avoid npm EOVERRIDE: do not update packages that are only security overrides in lockstep with conflicting ranges",
       "matchPackageNames": [
         "ip-address"
