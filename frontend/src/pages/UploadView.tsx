@@ -840,7 +840,17 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
             {!uploading && (
                 <PresetBar
                     activeId={presetId}
-                    onSelect={applyPreset}
+                    onSelect={(id) => {
+                        if (id === 'living' && appCfg?.featureLiveShares === false) {
+                            notify('Live shares are disabled by the administrator', 'error');
+                            return;
+                        }
+                        if (id === 'request' && appCfg?.featureReverseEmbed === false) {
+                            notify('File requests are disabled by the administrator', 'error');
+                            return;
+                        }
+                        applyPreset(id);
+                    }}
                     summary={presetSummary}
                     className="mb-3"
                 />
@@ -1187,17 +1197,19 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
                                                 onChange={e => setAdvanced(a => ({ ...a, notify_expiry: e.target.checked }))}
                                                 label="Herinnering 24 uur voor verlopen"
                                             />
-                                            <div>
-                                                <label className="label-form-compact">Webhook URL (optioneel)</label>
-                                                <input
-                                                    className="input-field font-mono text-sm"
-                                                    type="url"
-                                                    placeholder="https://hooks.example.com/…"
-                                                    value={advanced.webhook_url}
-                                                    onChange={e => setAdvanced(a => ({ ...a, webhook_url: e.target.value }))}
-                                                />
-                                                <p className="text-[10px] text-neutral-500 mt-1">Alleen publieke https-hosts; private IPs vereisen WEBHOOK_ALLOWLIST.</p>
-                                            </div>
+                                            {appCfg?.featureWebhooks !== false && (
+                                                <div>
+                                                    <label className="label-form-compact">Webhook URL (optioneel)</label>
+                                                    <input
+                                                        className="input-field font-mono text-sm"
+                                                        type="url"
+                                                        placeholder="https://hooks.example.com/…"
+                                                        value={advanced.webhook_url}
+                                                        onChange={e => setAdvanced(a => ({ ...a, webhook_url: e.target.value }))}
+                                                    />
+                                                    <p className="text-[10px] text-neutral-500 mt-1">Alleen publieke https-hosts; private IPs vereisen WEBHOOK_ALLOWLIST.</p>
+                                                </div>
+                                            )}
                                         </div>
                                     )}
                                 </div>

@@ -1094,7 +1094,15 @@ async function getConfig() {
             clamavScanInternalShares: false,
             ssoAdminGroups: [] as string[],
             appLocale: process.env.APP_LOCALE || 'en-GB',
-            serverTimezone: process.env.TZ || 'UTC'
+            serverTimezone: process.env.TZ || 'UTC',
+            // Fase 6 feature toggles (admin ConfigTabs)
+            featureLiveShares: true,
+            featureReverseEmbed: true,
+            featureReadableSlugs: true,
+            featureWebhooks: true,
+            allowNeverExpire: true,
+            reverseDefaultMaxSizeVal: 1,
+            reverseDefaultMaxSizeUnit: 'GB',
         };
 
         let finalConfig: any = defaults;
@@ -2554,6 +2562,10 @@ apiRouter.get('/utils/generate-id', authenticateToken, async (req, res) => {
     const safeLength = Math.min(Math.max(length, 8), 64);
 
     if (url.searchParams.get('style') === 'readable') {
+        const cfg = await getConfig();
+        if (cfg.featureReadableSlugs === false) {
+            return res.status(403).json({ error: 'Readable links are disabled by the administrator.' });
+        }
         try {
             for (let attempt = 0; attempt < 10; attempt++) {
                 const candidate = generateReadableSlug();
@@ -2898,6 +2910,18 @@ apiRouter.get('/config', async (req, res) => {
             chunkSizeVal: config.chunkSizeVal,
             chunkSizeUnit: config.chunkSizeUnit,
             shareIdLength: config.shareIdLength,
+            defaultExpirationVal: config.defaultExpirationVal,
+            defaultExpirationUnit: config.defaultExpirationUnit,
+            maxExpirationVal: config.maxExpirationVal,
+            maxExpirationUnit: config.maxExpirationUnit,
+            allowNeverExpire: config.allowNeverExpire !== false,
+            reverseDefaultMaxSizeVal: config.reverseDefaultMaxSizeVal ?? 1,
+            reverseDefaultMaxSizeUnit: config.reverseDefaultMaxSizeUnit || 'GB',
+            // Feature toggles (clients hide disabled capabilities)
+            featureLiveShares: config.featureLiveShares !== false,
+            featureReverseEmbed: config.featureReverseEmbed !== false,
+            featureReadableSlugs: config.featureReadableSlugs !== false,
+            featureWebhooks: config.featureWebhooks !== false,
             // Voeg deze regels toe zodat de login pagina weet wat mag:
             allowPasskeys: config.allowPasskeys,
             allowPasswordReset: config.allowPasswordReset,
@@ -3590,18 +3614,30 @@ apiRouter.post('/shares/init', authenticateToken, uploadLimiter, handleUploadId,
             const body = authReq.body as any;
             const bool = (v: unknown) => v === true || v === 'true';
             // Living-folder preset: is_live comes from the client; mutex with recipient uploads is enforced by DB CHECK.
-            const isLive = bool(body.is_live);
-            const allowRecipientUploads = bool(body.allow_recipient_uploads);
+            let isLive = bool(body.is_live);
+            let allowRecipientUploads = bool(body.allow_recipient_uploads);
+            if (isLive && config.featureLiveShares === false) {
+                return res.status(403).json({ error: 'Live shares are disabled by the administrator.' });
+            }
+            if (allowRecipientUploads && config.featureReverseEmbed === false) {
+                return res.status(403).json({ error: 'Recipient upload / reverse shares are disabled by the administrator.' });
+            }
             if (isLive && allowRecipientUploads) {
                 return res.status(400).json({ error: 'A share cannot be both live and accept recipient uploads.' });
+            }
+            if (expiresAt === null && config.allowNeverExpire === false) {
+                return res.status(400).json({ error: 'Never-expire shares are disabled. Set an expiry.' });
             }
             const stripExif = bool(body.strip_exif);
             const viewModeRaw = typeof body.view_mode === 'string' ? body.view_mode : 'auto';
             const viewMode = ['auto', 'list', 'gallery'].includes(viewModeRaw) ? viewModeRaw : 'auto';
-            const webhookUrl =
+            let webhookUrl =
                 typeof body.webhook_url === 'string' && body.webhook_url.trim()
                     ? body.webhook_url.trim().slice(0, 2048)
                     : null;
+            if (webhookUrl && config.featureWebhooks === false) {
+                return res.status(403).json({ error: 'Webhooks are disabled by the administrator.' });
+            }
             if (webhookUrl) {
                 try {
                     const u = new URL(webhookUrl);
@@ -3914,6 +3950,9 @@ apiRouter.post('/shares/:id/finalize', authenticateToken, uploadLimiter, async (
 
         clearUploadSessionKeys(id);
         await logAudit(authReq.user!.id, 'share_created', 'share', id, req, { fileCount, via: 'tus' });
+        if (share?.is_live) {
+            await logAudit(authReq.user!.id, 'share.live.file_added', 'share', id, req, { fileCount, via: 'tus' });
+        }
         void onShareFilesChanged(id).catch((e) => console.error('Zip invalidation failed:', e));
         return res.json({
             success: true,
@@ -4056,6 +4095,9 @@ apiRouter.post('/shares/:id/finalize', authenticateToken, uploadLimiter, async (
         }
 
         await logAudit(authReq.user!.id, 'share_created', 'share', id, req, { fileCount: files.length });
+        if (share?.is_live) {
+            await logAudit(authReq.user!.id, 'share.live.file_added', 'share', id, req, { fileCount: files.length });
+        }
         try {
             await postProcessClassicShareMedia(id, share?.strip_exif === true);
         } catch (mediaErr: any) {
@@ -4301,6 +4343,14 @@ apiRouter.put('/shares/:id', authenticateToken, uploadLimiter, checkUploadLimits
         if (filesAdded || metaChanged) {
             await onShareFilesChanged(newId);
         }
+        if (filesAdded) {
+            const liveCheck = await pool.query('SELECT is_live FROM shares WHERE id = $1', [newId]);
+            if (liveCheck.rows[0]?.is_live) {
+                await logAudit(authReq.user!.id, 'share.live.file_added', 'share', newId, req, {
+                    staged: stagedList.length,
+                });
+            }
+        }
 
         res.json({ success: true, newId });
     } catch (e: any) {
@@ -4329,6 +4379,10 @@ apiRouter.patch('/shares/:id/capabilities', authenticateToken, uploadLimiter, as
     const { id } = req.params;
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
     try {
+        const cfg = await getConfig();
+        if (authReq.body?.is_live === true && cfg.featureLiveShares === false) {
+            return res.status(403).json({ error: 'Live shares are disabled by the administrator.' });
+        }
         const row = await pool.query('SELECT user_id, is_live, allow_recipient_uploads FROM shares WHERE id = $1', [id]);
         const ownership = evaluateShareOwnership(row.rows[0], authReq.user!.id);
         if (!ownership.ok) return res.status(ownership.status).json({ error: ownership.error });
@@ -4345,6 +4399,74 @@ apiRouter.patch('/shares/:id/capabilities', authenticateToken, uploadLimiter, as
     } catch (e: any) {
         console.error('Capabilities update error:', e);
         res.status(500).json({ error: 'Failed to update capabilities' });
+    }
+});
+
+/** Admin: list all shares (outbound + reverse) for revoke / overview. */
+apiRouter.get('/admin/shares', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const config = await getConfig();
+        const baseUrl = getBaseUrl(config, req);
+        const result = await pool.query(
+            `SELECT s.id, s.user_id, s.name, s.expires_at, s.created_at, s.is_live, s.allow_recipient_uploads,
+                    s.download_count, s.max_downloads, u.email AS owner_email,
+                    (SELECT COUNT(*)::int FROM files f WHERE f.share_id = s.id) AS file_count
+             FROM shares s
+             LEFT JOIN users u ON u.id = s.user_id
+             ORDER BY s.created_at DESC
+             LIMIT 500`
+        );
+        res.json(result.rows.map((r) => ({
+            ...r,
+            url: `${baseUrl}/s/${r.id}`,
+            kind: r.allow_recipient_uploads ? 'reverse' : r.is_live ? 'live' : 'outbound',
+        })));
+    } catch (e: any) {
+        console.error('Admin shares list error:', e);
+        res.status(500).json({ error: 'Failed to list shares' });
+    }
+});
+
+/** Admin revoke: delete any share regardless of owner. */
+apiRouter.delete('/admin/shares/:id', authenticateToken, requireAdmin, async (req, res) => {
+    const authReq = req as AuthRequest;
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
+    try {
+        const row = await pool.query('SELECT id, user_id, is_live, allow_recipient_uploads FROM shares WHERE id = $1', [id]);
+        if (row.rows.length === 0) return res.status(404).json({ error: 'Not found' });
+        cancelScheduledZipRebuild(id);
+        await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
+        try {
+            await fs.rm(path.join(UPLOAD_DIR, id), { recursive: true, force: true });
+        } catch { /* disk cleanup best-effort */ }
+        await pool.query('DELETE FROM shares WHERE id = $1', [id]);
+        await logAudit(authReq.user!.id, 'share_revoked', 'share', id, req, {
+            ownerId: row.rows[0].user_id,
+            is_live: row.rows[0].is_live,
+            allow_recipient_uploads: row.rows[0].allow_recipient_uploads,
+        });
+        res.json({ success: true });
+    } catch (e: any) {
+        console.error('Admin revoke error:', e);
+        res.status(500).json({ error: 'Failed to revoke share' });
+    }
+});
+
+apiRouter.get('/audit', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(String(req.query.limit || '100'), 10) || 100, 500);
+        const result = await pool.query(
+            `SELECT id, user_id, action, resource_type, resource_id, ip_address, created_at, details
+             FROM audit_logs
+             ORDER BY created_at DESC
+             LIMIT $1`,
+            [limit]
+        );
+        res.json(result.rows);
+    } catch (e: any) {
+        console.error('Audit list error:', e);
+        res.status(500).json({ error: 'Failed to load audit logs' });
     }
 });
 
@@ -4716,6 +4838,9 @@ apiRouter.delete('/shares/:id/files/:fileId', authenticateToken, uploadLimiter, 
 
         // Zip is removed from disk immediately; stale mark + debounced rebuild (skipped for blind drops).
         await onShareFilesChanged(id);
+        if (file.rows[0].is_live) {
+            await logAudit(authReq.user!.id, 'share.live.file_deleted', 'share', id, req, { fileId });
+        }
 
         res.json({ success: true, shareDeleted: false });
     } else {
@@ -4811,6 +4936,12 @@ apiRouter.delete('/shares/:id/folder', authenticateToken, uploadLimiter, async (
         }
 
         await onShareFilesChanged(id);
+        if (shareRes.rows[0].is_live) {
+            await logAudit(authReq.user!.id, 'share.live.folder_mutated', 'share', id, req, {
+                folderPath: folderPath || null,
+                folderId: folderIdParam || null,
+            });
+        }
         await logAudit(authReq.user!.id, 'folder_deleted', 'share', id, req, {
             folder: folderPath || rootFolderId,
             fileCount: files.length,
@@ -4921,6 +5052,9 @@ apiRouter.post('/reverse', authenticateToken, async (req, res) => {
         const { name, maxSize, expirationVal, expirationUnit, password, notify, sendEmailTo, thankYouMessage, customSlug } = validated;
 
         const config = await getConfig();
+        if (config.featureReverseEmbed === false) {
+            return res.status(403).json({ error: 'Recipient upload / reverse shares are disabled by the administrator.' });
+        }
         const maxAllowedBytes = getBytes(config.maxSizeVal || 10, config.maxSizeUnit || 'GB');
         const cappedMaxSize = Math.min(maxSize, maxAllowedBytes);
 
@@ -6063,6 +6197,7 @@ apiRouter.post('/public/reverse/:id/finalize', uploadLimiter, async (req, res) =
 
 
     const client = await pool.connect();
+    let shareOwnerId: number | null = null;
 
     try {
         const config = await getConfig();
@@ -6076,6 +6211,7 @@ apiRouter.post('/public/reverse/:id/finalize', uploadLimiter, async (req, res) =
             ...finalizeTarget.row,
             current_used: await getReverseTargetUsage(client, finalizeTarget),
         };
+        shareOwnerId = share.user_id ?? null;
 
         if (share.password_hash) {
             const cookies = parseCookies(req);
@@ -6211,7 +6347,20 @@ apiRouter.post('/public/reverse/:id/finalize', uploadLimiter, async (req, res) =
     } catch (e: any) {
         await client.query('ROLLBACK');
         console.error("Finalize error:", e);
-        const status = e.message.includes('Virus') ? 400 : 500;
+        const msg = e?.message || '';
+        if (typeof msg === 'string' && msg.toLowerCase().includes('virus')) {
+            try {
+                await logAudit(
+                    shareOwnerId,
+                    'share.recipient_upload.infected',
+                    'share',
+                    String(id),
+                    req,
+                    { error: msg }
+                );
+            } catch { /* audit must not mask the response */ }
+        }
+        const status = msg.includes('Virus') ? 400 : 500;
         res.status(status).json({ error: e.message || 'Fail' });
     } finally {
         client.release();
