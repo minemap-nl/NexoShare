@@ -5,16 +5,16 @@ export type SharePreset = {
 };
 
 export const SHARE_PRESETS: SharePreset[] = [
-    { id: 'quick', label: 'Quick share', hint: 'Short-lived link, no extras' },
-    { id: 'business', label: 'Business', hint: 'One week, ready for clients' },
-    { id: 'living', label: 'Living folder', hint: 'Long-lived link you can keep updating' },
-    { id: 'request', label: 'Request files', hint: 'Collect files from others' },
+    { id: 'quick', label: 'Snel delen', hint: 'Korte link, geen extra opties' },
+    { id: 'business', label: 'Zakelijk', hint: 'Eén week, klaar voor klanten' },
+    { id: 'living', label: 'Levende map', hint: 'Blijvende link die je later bijwerkt' },
+    { id: 'request', label: 'Bestanden opvragen', hint: 'Laat anderen bestanden uploaden' },
 ];
 
 export type PresetBarProps = {
     activeId: string | null;
     onSelect: (id: string) => void;
-    /** Subtle line under the pills, e.g. "Expires in 7 days · No password". */
+    /** Subtle line under the pills, e.g. "Verloopt over 7 dagen · Geen wachtwoord". */
     summary?: string;
     disabled?: boolean;
     className?: string;

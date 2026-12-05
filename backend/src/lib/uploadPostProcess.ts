@@ -1,4 +1,5 @@
-import type { ScanStatus } from '@nexoshare/shared';
+/** Mirrors @nexoshare/shared ScanStatus — local to avoid tsc rootDir crossing into ../shared. */
+export type ScanStatus = 'pending' | 'scanning' | 'clean' | 'infected' | 'failed';
 
 /** Minimal pg surface so tests can pass a fake. */
 export type PostProcessPool = {

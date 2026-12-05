@@ -79,6 +79,19 @@ import {
 } from './lib/shareFolders';
 import { enqueuePaths } from './lib/pendingDeletions';
 import { extractShareToken, issueShareToken, verifyShareToken } from './lib/shareTokens';
+import { parseWebhookAllowlist } from './lib/webhookSecurity';
+import {
+    computeExtendedExpiry,
+    hashExtendToken,
+    issueExtendToken,
+    verifyExtendToken,
+} from './lib/extendTokens';
+import {
+    dispatchShareNotification,
+    recordFirstDownload,
+    recordFirstView,
+    type NotifyDeps,
+} from './lib/shareNotifications';
 import { initUploadPostProcess, requeueStaleScans } from './lib/uploadPostProcess';
 import { createMediaPostProcessor, processImageMedia } from './lib/mediaPostProcess';
 import { generateThumbnail, getThumbnailPath, isThumbnailableMime } from './lib/thumbnails';
@@ -88,7 +101,9 @@ import {
     resolveEffectiveViewMode,
 } from './lib/mediaPolicy';
 import { createTusServer, tusMiddleware } from './lib/tusUpload';
-import type { ScanStatus, UploadStatusResponse } from '@nexoshare/shared';
+/** Local mirrors of @nexoshare/shared — keeps tsc rootDir inside backend/. */
+type ScanStatus = 'pending' | 'scanning' | 'clean' | 'infected' | 'failed';
+type UploadStatusResponse = { status: ScanStatus };
 import {
     isValidSlug,
     slugInvalidReason,
@@ -221,12 +236,16 @@ const SHARE_ZIPS_DIR = getShareZipsDir(UPLOAD_DIR);
 fs.mkdir(TEMP_DIR, { recursive: true }).catch(() => { });
 fs.mkdir(SYSTEM_DIR, { recursive: true }).catch(() => { });
 fs.mkdir(SHARE_ZIPS_DIR, { recursive: true }).catch(() => { });
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET || JWT_SECRET === 'dev-secret-change-me') {
-    console.error('❌ CRITICAL: JWT_SECRET must be set in environment variables!');
-    console.error('Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
-    process.exit(1);
+function requireJwtSecret(): string {
+    const secret = process.env.JWT_SECRET;
+    if (!secret || secret === 'dev-secret-change-me') {
+        console.error('❌ CRITICAL: JWT_SECRET must be set in environment variables!');
+        console.error('Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
+        process.exit(1);
+    }
+    return secret;
 }
+const JWT_SECRET: string = requireJwtSecret();
 
 fs.mkdir(TEMP_DIR, { recursive: true }).catch(() => { });
 
@@ -435,6 +454,15 @@ cron.schedule('0 * * * *', async () => {
         console.error('❌ Fout bij opruiming:', e);
     } finally {
         client.release();
+    }
+});
+
+/** Soft-expiry: notify owners ~24h before expires_at (once per cycle via expiration_notified_at). */
+cron.schedule('*/15 * * * *', async () => {
+    try {
+        await processSoftExpiryNotifications();
+    } catch (e: any) {
+        console.error('❌ Soft-expiry cron failed:', e?.message || e);
     }
 });
 
@@ -1456,6 +1484,74 @@ async function sendEmail(to: string, subject: string, rawMessage: string, ctaLin
         // Log the SPECIFIC error to the server console so you can see it
         console.error("❌ SMTP SEND ERROR:", e.message);
         throw e; // Rethrow so the 500 triggers (but now you know why)
+    }
+}
+
+function makeNotifyDeps(req?: Request): NotifyDeps {
+    return {
+        pool,
+        sendEmail,
+        logAudit: async (userId, action, resourceType, resourceId, r, details) => {
+            await logAudit(userId, action, resourceType, resourceId, (r as Request) || (req as Request) || ({} as Request), details);
+        },
+        getBaseUrl: (r) => {
+            // Sync fallback; callers that need config.appUrl should pass it via extendUrl.
+            return getBaseUrl({}, (r as Request) || req);
+        },
+        req,
+    };
+}
+
+async function processSoftExpiryNotifications(): Promise<void> {
+    const rows = await pool.query(
+        `SELECT id, name, user_id, expires_at, webhook_url, notify_expiry, notify_first_view,
+                notify_first_download, notify_recipient_upload
+         FROM shares
+         WHERE expires_at IS NOT NULL
+           AND expires_at > NOW()
+           AND expires_at <= NOW() + INTERVAL '24 hours'
+           AND expiration_notified_at IS NULL`
+    );
+    if (rows.rows.length === 0) return;
+
+    const config = await getConfig();
+    const baseUrl = getBaseUrl(config);
+    const deps: NotifyDeps = {
+        ...makeNotifyDeps(),
+        getBaseUrl: () => baseUrl,
+    };
+
+    for (const share of rows.rows) {
+        try {
+            const issued = issueExtendToken();
+            const claim = await pool.query(
+                `UPDATE shares
+                 SET extend_token_hash = $1,
+                     extend_token_expires_at = $2
+                 WHERE id = $3 AND expiration_notified_at IS NULL
+                 RETURNING id`,
+                [issued.tokenHash, issued.expiresAt, share.id]
+            );
+            if (claim.rows.length === 0) continue;
+
+            const extendUrl = `${baseUrl}/extend/${issued.token}`;
+            const when = share.expires_at ? new Date(share.expires_at).toUTCString() : 'soon';
+            await dispatchShareNotification(deps, share, 'expiry_soon', {
+                extendUrl,
+                detailHtml: `<p>Your share <strong>${String(share.name || 'Share')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')}</strong> expires on <strong>${when}</strong>.</p>
+                    <p>Use the button below to extend it by 7 days. This link will not extend the share until you confirm.</p>`,
+            });
+            await pool.query(
+                `UPDATE shares SET expiration_notified_at = NOW() WHERE id = $1 AND expiration_notified_at IS NULL`,
+                [share.id]
+            );
+            console.log(`⏳ Soft-expiry notice sent for share ${share.id}`);
+        } catch (e: any) {
+            console.error(`Soft-expiry notice failed for ${share.id}:`, e?.message || e);
+        }
     }
 }
 
@@ -3491,10 +3587,61 @@ apiRouter.post('/shares/init', authenticateToken, uploadLimiter, handleUploadId,
         }
 
         try {
-            // Living-folder preset: is_live comes from the client; it can never coexist with recipient uploads (new shares are forward-only).
-            const isLive = (authReq.body as any).is_live === true || (authReq.body as any).is_live === 'true';
-            await client.query(`INSERT INTO shares (id, user_id, name, password_hash, expires_at, recipients, message, max_downloads, is_live) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-                [shareId, authReq.user!.id, name || 'Share', passwordHash, expiresAt, recipients, message, maxDownloads || null, isLive]);
+            const body = authReq.body as any;
+            const bool = (v: unknown) => v === true || v === 'true';
+            // Living-folder preset: is_live comes from the client; mutex with recipient uploads is enforced by DB CHECK.
+            const isLive = bool(body.is_live);
+            const allowRecipientUploads = bool(body.allow_recipient_uploads);
+            if (isLive && allowRecipientUploads) {
+                return res.status(400).json({ error: 'A share cannot be both live and accept recipient uploads.' });
+            }
+            const stripExif = bool(body.strip_exif);
+            const viewModeRaw = typeof body.view_mode === 'string' ? body.view_mode : 'auto';
+            const viewMode = ['auto', 'list', 'gallery'].includes(viewModeRaw) ? viewModeRaw : 'auto';
+            const webhookUrl =
+                typeof body.webhook_url === 'string' && body.webhook_url.trim()
+                    ? body.webhook_url.trim().slice(0, 2048)
+                    : null;
+            if (webhookUrl) {
+                try {
+                    const u = new URL(webhookUrl);
+                    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+                        return res.status(400).json({ error: 'Webhook URL must be http or https' });
+                    }
+                    // Early reject obvious loopback unless allowlisted (full anti-rebinding runs at dispatch).
+                    const allow = parseWebhookAllowlist(process.env.WEBHOOK_ALLOWLIST);
+                    const hostOk = allow.length === 0 || allow.includes(u.hostname.toLowerCase());
+                    if (!hostOk) {
+                        return res.status(400).json({ error: 'Webhook host is not in WEBHOOK_ALLOWLIST' });
+                    }
+                } catch {
+                    return res.status(400).json({ error: 'Invalid webhook URL' });
+                }
+            }
+            const notifyFirstView = bool(body.notify_first_view);
+            const notifyFirstDownload = bool(body.notify_first_download);
+            const notifyRecipientUpload = bool(body.notify_recipient_upload);
+            const notifyExpiry = body.notify_expiry === false || body.notify_expiry === 'false' ? false : true;
+
+            await client.query(
+                `INSERT INTO shares (
+                    id, user_id, name, password_hash, expires_at, recipients, message, max_downloads,
+                    is_live, allow_recipient_uploads, strip_exif, view_mode, webhook_url,
+                    notify_first_view, notify_first_download, notify_recipient_upload, notify_expiry,
+                    notify_email, zip_status
+                 ) VALUES (
+                    $1,$2,$3,$4,$5,$6,$7,$8,
+                    $9,$10,$11,$12,$13,
+                    $14,$15,$16,$17,
+                    $18,$19
+                 )`,
+                [
+                    shareId, authReq.user!.id, name || 'Share', passwordHash, expiresAt, recipients, message, maxDownloads || null,
+                    isLive, allowRecipientUploads, stripExif, viewMode, webhookUrl,
+                    notifyFirstView, notifyFirstDownload, notifyRecipientUpload, notifyExpiry,
+                    notifyRecipientUpload, allowRecipientUploads ? 'none' : 'none',
+                ]
+            );
         } catch (err: any) {
             // Check voor Postgres Unique Violation error code (23505)
             if (err.code === '23505') {
@@ -4424,6 +4571,7 @@ apiRouter.get('/shares/:id/download', downloadLimiter, async (req, res) => {
             if (row.max_downloads != null && row.download_count >= row.max_downloads) {
                 await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
             }
+            void recordFirstDownload(makeNotifyDeps(req), String(id)).catch(() => {});
             res.cookie(dlCookieName, '1', {
                 httpOnly: true,
                 sameSite: 'lax',
@@ -4802,8 +4950,8 @@ apiRouter.post('/reverse', authenticateToken, async (req, res) => {
         await pool.query(
             `INSERT INTO shares
                 (id, user_id, name, password_hash, expires_at, allow_recipient_uploads, is_live,
-                 recipient_max_total, notify_email, thank_you_message, zip_status)
-             VALUES ($1, $2, $3, $4, $5, TRUE, FALSE, $6, $7, $8, 'none')`,
+                 recipient_max_total, notify_email, notify_recipient_upload, thank_you_message, zip_status)
+             VALUES ($1, $2, $3, $4, $5, TRUE, FALSE, $6, $7, $7, $8, 'none')`,
             [id, authReq.user!.id, finalName, passHash, expiresAt, cappedMaxSize, notify, thankYouMessage || null]
         );
         const baseUrl = getBaseUrl(config, req);
@@ -5078,6 +5226,12 @@ apiRouter.get('/public/shares/:id', publicLimiter, async (req, res) => {
     const files = isProtected
         ? []
         : await listShareFilesForClient(canonicalId);
+
+    // First view (unlocked shares only — password gate counts after verify).
+    if (!isProtected) {
+        void recordFirstView(makeNotifyDeps(req), canonicalId).catch(() => {});
+    }
+
     res.json({
         id: canonicalId,
         name: s.name,
@@ -5087,6 +5241,89 @@ apiRouter.get('/public/shares/:id', publicLimiter, async (req, res) => {
         appName: config.appName,
         view_mode: s.view_mode || 'auto',
         effectiveViewMode: resolveEffectiveViewMode(s.view_mode, files),
+    });
+});
+
+/**
+ * Soft-expiry extend: GET never mutates (mail scanners). POST extends +7 days and clears
+ * expiration_notified_at so the next cycle can notify again.
+ */
+apiRouter.get('/extend/:token', publicLimiter, async (req, res) => {
+    const token = String(req.params.token || '');
+    if (!token || token.length < 16 || token.length > 128) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    const tokenHash = hashExtendToken(token);
+    const row = await pool.query(
+        `SELECT id, name, expires_at, extend_token_hash, extend_token_expires_at
+         FROM shares
+         WHERE extend_token_hash = $1`,
+        [tokenHash]
+    );
+    if (row.rows.length === 0) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    const share = row.rows[0];
+    if (share.extend_token_expires_at && new Date(share.extend_token_expires_at) < new Date()) {
+        return res.status(410).json({ error: 'This extend link has expired' });
+    }
+    if (!verifyExtendToken(token, share.extend_token_hash)) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    res.json({
+        shareId: share.id,
+        name: share.name,
+        expiresAt: share.expires_at,
+        extendDays: 7,
+        // Confirmation required — callers must POST to actually extend.
+        confirmRequired: true,
+    });
+});
+
+apiRouter.post('/extend/:token', publicLimiter, async (req, res) => {
+    const token = String(req.params.token || '');
+    if (!token || token.length < 16 || token.length > 128) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    const tokenHash = hashExtendToken(token);
+    const row = await pool.query(
+        `SELECT id, name, expires_at, extend_token_hash, extend_token_expires_at, user_id
+         FROM shares WHERE extend_token_hash = $1`,
+        [tokenHash]
+    );
+
+    if (row.rows.length === 0) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    const share = row.rows[0];
+    if (!verifyExtendToken(token, share.extend_token_hash)) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    if (share.extend_token_expires_at && new Date(share.extend_token_expires_at) < new Date()) {
+        return res.status(410).json({ error: 'This extend link has expired' });
+    }
+
+    const newExpiry = computeExtendedExpiry(share.expires_at, 7);
+    await pool.query(
+        `UPDATE shares
+         SET expires_at = $1,
+             expiration_notified_at = NULL,
+             extend_token_hash = NULL,
+             extend_token_expires_at = NULL
+         WHERE id = $2 AND extend_token_hash = $3`,
+        [newExpiry, share.id, tokenHash]
+    );
+    await logAudit(share.user_id, 'share.extended', 'share', share.id, req, {
+        newExpiresAt: newExpiry.toISOString(),
+    });
+
+    const config = await getConfig();
+    const baseUrl = getBaseUrl(config, req);
+    res.json({
+        success: true,
+        expiresAt: newExpiry.toISOString(),
+        shareUrl: `${baseUrl}/s/${share.id}`,
+        name: share.name,
     });
 });
 
@@ -5118,6 +5355,9 @@ apiRouter.post('/shares/:id/verify', loginLimiter, async (req, res) => {
 
         // Reverse capability = blind drop: never expose recipient uploads (4C hardens the remaining routes).
         const files = result.rows[0].allow_recipient_uploads === true ? [] : await listShareFilesForClient(req.params.id);
+        if (result.rows[0].allow_recipient_uploads !== true) {
+            void recordFirstView(makeNotifyDeps(req), String(id)).catch(() => {});
+        }
         res.json({
             valid: true,
             files,
@@ -5222,6 +5462,8 @@ const shareFileHandler = async (req: any, res: any) => {
         if (updateRes.rowCount === 0) {
             return res.status(410).end();
         }
+
+        void recordFirstDownload(makeNotifyDeps(req), String(id)).catch(() => {});
 
         // Cookie zetten - Forceer secure wanneer productie of HTTPS app URL
         const cfg = await getConfig();
@@ -5939,17 +6181,29 @@ apiRouter.post('/public/reverse/:id/finalize', uploadLimiter, async (req, res) =
                 .catch((e) => console.error('Zip invalidation failed:', e));
         }
 
-        // Notificatie Email
-        if (share.notify_email) {
-            try {
-                const creator = await pool.query('SELECT email FROM users WHERE id = $1', [share.user_id]);
-                if (creator.rows.length > 0) {
-                    const baseUrl = getBaseUrl(config, req);
-                    await sendEmail(creator.rows[0].email, `New Upload in "${share.name}"`,
-                        `<p>There are ${files.length} new files uploaded via your public link.</p>`,
-                        `${baseUrl}/reverse`, 'View Dashboard');
+        // Recipient-upload notification (email + optional webhook).
+        {
+            const notifyRow = await pool.query(
+                `SELECT id, name, user_id, webhook_url, notify_first_view, notify_first_download,
+                        COALESCE(notify_recipient_upload, notify_email, FALSE) AS notify_recipient_upload,
+                        notify_expiry
+                 FROM shares WHERE id = $1`,
+                [id]
+            );
+            if (notifyRow.rows.length > 0) {
+                const row = notifyRow.rows[0];
+                // Honour legacy notify_email when the dedicated flag column is unset/false but notify_email is true.
+                if (share.notify_email && !row.notify_recipient_upload) {
+                    row.notify_recipient_upload = true;
                 }
-            } catch (mailErr) { }
+                void dispatchShareNotification(makeNotifyDeps(req), row, 'recipient_upload', {
+                    fileCount: files.length,
+                    detailHtml: `<p>There are ${files.length} new file(s) uploaded via your public link <strong>${String(share.name || '')
+                        .replace(/&/g, '&amp;')
+                        .replace(/</g, '&lt;')
+                        .replace(/>/g, '&gt;')}</strong>.</p>`,
+                }).catch(() => {});
+            }
         }
 
         res.json({ success: true });
@@ -6383,6 +6637,16 @@ async function initDB() {
                     // Fase 4A: reverse_shares → unified shares
                     `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_email BOOLEAN DEFAULT FALSE`,
                     `ALTER TABLE shares ADD COLUMN IF NOT EXISTS thank_you_message TEXT`,
+                    // Fase 5: webhooks + soft-expiry extend tokens
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS webhook_url TEXT`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_first_view BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_first_download BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_recipient_upload BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_expiry BOOLEAN DEFAULT TRUE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS first_viewed_at TIMESTAMPTZ`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS first_downloaded_at TIMESTAMPTZ`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS extend_token_hash VARCHAR(64)`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS extend_token_expires_at TIMESTAMPTZ`,
                     // ON UPDATE CASCADE so renaming a share slug keeps its aliases pointing at it.
                     `CREATE TABLE IF NOT EXISTS share_id_aliases (
                         alias_id VARCHAR(64) PRIMARY KEY,
@@ -6390,6 +6654,7 @@ async function initDB() {
                         created_at TIMESTAMPTZ DEFAULT NOW()
                     )`,
                     `CREATE INDEX IF NOT EXISTS idx_share_id_aliases_share ON share_id_aliases(share_id)`,
+                    `CREATE INDEX IF NOT EXISTS idx_shares_soft_expiry ON shares (expires_at) WHERE expiration_notified_at IS NULL AND expires_at IS NOT NULL`,
                 ];
 
                 for (const fix of schemaFixes) {

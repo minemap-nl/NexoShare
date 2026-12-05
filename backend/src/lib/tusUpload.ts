@@ -170,7 +170,8 @@ export function createTusServer(deps: TusDeps): TusServer {
             const shareId = upload.metadata?.[META_SHARE_ID];
             if (!shareId) {
                 // Staged for later claim — keep tus bytes + .json metadata.
-                return { status_code: 204, headers: { 'X-NexoShare-Tus-Id': upload.id } };
+                const headers: Record<string, string | number> = { 'X-NexoShare-Tus-Id': upload.id };
+                return { status_code: 204, headers };
             }
 
             const source = path.join(tusDir, upload.id);
@@ -218,7 +219,8 @@ export function createTusServer(deps: TusDeps): TusServer {
             }
 
             enqueueUploadPostProcess(fileId);
-            return { status_code: 204, headers: { [TUS_FILE_ID_HEADER]: fileId } };
+            const headers: Record<string, string | number> = { [TUS_FILE_ID_HEADER]: fileId };
+            return { status_code: 204, headers };
         },
     });
 

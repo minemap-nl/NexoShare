@@ -12,6 +12,6 @@
       "@nexoshare/shared": ["../shared/src/index.ts"]
     }
   },
-  "include": ["src/**/*", "../shared/src/**/*"],
+  "include": ["src/**/*"],
   "exclude": ["node_modules", "scripts", "dist"]
 }

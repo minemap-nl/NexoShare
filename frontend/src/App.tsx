@@ -10,6 +10,7 @@ import { ReverseRedirect } from './pages/ReverseRedirect';
 import { EmbedUploadPage } from './pages/EmbedUploadPage';
 import { LoginPage } from './pages/LoginPage';
 import { PasswordResetPage } from './pages/PasswordResetPage';
+import { ExtendPage } from './pages/ExtendPage';
 
 function App() {
     const { user, token, login, logout, loading } = useAuth();
@@ -25,6 +26,7 @@ function App() {
                             <Route path="/s/:id" element={<DownloadPage />} />
                             <Route path="/r/:id" element={<ReverseRedirect />} />
                             <Route path="/embed/:id" element={<EmbedUploadPage />} />
+                            <Route path="/extend/:token" element={<ExtendPage />} />
                             <Route path="/login" element={!user ? <LoginPage onLogin={login} /> : <Navigate to="/" />} />
                             <Route path="/reset-password" element={<PasswordResetPage />} />
                             <Route path="/*" element={user ? <Dashboard user={user} token={token} logout={logout} /> : <Navigate to="/login" />} />

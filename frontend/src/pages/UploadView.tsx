@@ -80,12 +80,26 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
         expirationVal: 1 as number | '', expirationUnit: 'Weeks',
         maxDownloads: undefined as number | undefined
     });
+    /** Laag 3 capability + notification options (progressive disclosure). */
+    const [advanced, setAdvanced] = useState({
+        is_live: false,
+        allow_recipient_uploads: false,
+        view_mode: 'auto' as 'auto' | 'list' | 'gallery',
+        strip_exif: false,
+        webhook_url: '',
+        notify_first_view: false,
+        notify_first_download: false,
+        notify_recipient_upload: false,
+        notify_expiry: true,
+    });
+    const [openCollab, setOpenCollab] = useState(false);
+    const [openPrivacy, setOpenPrivacy] = useState(false);
     const [idLength, setIdLength] = useState(12);
     const slugAvailability = useSlugAvailability(options.customSlug, showSettings);
     const [contacts, setContacts] = useState<any[]>([]);
     /** Folder currently shown in the staging FileBrowser ('' = root). */
     const [browserPath, setBrowserPath] = useState('');
-    /** Selected share preset (UI only for now; not sent to the backend). */
+    /** Selected share preset. */
     const [presetId, setPresetId] = useState<string | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const folderInputRef = useRef<HTMLInputElement>(null); // Nieue Ref voor mappen
@@ -116,6 +130,8 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
     useEffect(() => { optionsRef.current = options; }, [options]);
     const presetIdRef = useRef<string | null>(presetId);
     useEffect(() => { presetIdRef.current = presetId; }, [presetId]);
+    const advancedRef = useRef(advanced);
+    useEffect(() => { advancedRef.current = advanced; }, [advanced]);
 
     useEscapeKey(() => setShowSettings(false), showSettings && !isConfirming && !isPreviewing);
     const [locale, setLocale] = useState('en-GB');
@@ -318,9 +334,42 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
         let storageHandled = false;
 
         const optsNow = optionsRef.current;
+        const advNow = advancedRef.current;
         saveUploadState({ files: filesRef.current, options: optsNow, uploading: true, progress: 0 });
 
         try {
+            // Bestanden opvragen: create a reverse/request share without owner files.
+            if (presetIdRef.current === 'request' || advNow.allow_recipient_uploads) {
+                const configRes = await fetch(`${API_URL}/config`, { credentials: 'include' });
+                const config = await configRes.json();
+                const maxSizeVal = Number(config?.maxSizeVal ?? 10) || 10;
+                const maxSizeUnit = String(config?.maxSizeUnit ?? 'GB');
+                const unitMul: Record<string, number> = {
+                    KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4,
+                };
+                const maxSize = maxSizeVal * (unitMul[maxSizeUnit] || unitMul.GB);
+                const reverseRes = await axios.post(`${API_URL}/reverse`, {
+                    name: optsNow.name || 'Bestanden opvragen',
+                    password: optsNow.password || undefined,
+                    expirationVal: Number(optsNow.expirationVal) || 0,
+                    expirationUnit: optsNow.expirationUnit,
+                    customSlug: optsNow.customSlug || undefined,
+                    maxSize,
+                    notify: !!advNow.notify_recipient_upload,
+                    thankYouMessage: optsNow.message || undefined,
+                    sendEmailTo: optsNow.recipients?.split(',')[0]?.trim() || undefined,
+                });
+                clearUploadState();
+                storageHandled = true;
+                setResult({
+                    shareUrl: reverseRes.data.url,
+                    recipientsNotified: !!optsNow.recipients,
+                });
+                dispatchSharesListChanged();
+                notify('Upload request ready', 'success');
+                return;
+            }
+
             const configRes = await fetch(`${API_URL}/config`, { credentials: 'include' });
             const config = await configRes.json();
 
@@ -352,8 +401,14 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
 
             const initPayload = {
                 ...optsNow,
-                // Living folder preset: keep the link updatable and its zip fresh.
-                ...(presetIdRef.current === 'living' ? { is_live: true } : {}),
+                is_live: advNow.is_live || presetIdRef.current === 'living',
+                strip_exif: advNow.strip_exif,
+                view_mode: advNow.view_mode,
+                webhook_url: advNow.webhook_url.trim() || undefined,
+                notify_first_view: advNow.notify_first_view,
+                notify_first_download: advNow.notify_first_download,
+                notify_recipient_upload: advNow.notify_recipient_upload,
+                notify_expiry: advNow.notify_expiry,
                 totalUploadBytes: totalUploadSize,
                 fileNames: uploadableFiles.map((item) => item.path || item.name),
             };
@@ -552,32 +607,99 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
         setPresetId(id);
         switch (id) {
             case 'quick':
-                // Short-lived link without a password.
                 setOpts(prev => ({ ...prev, expirationVal: 1, expirationUnit: 'Days', password: '' }));
+                setAdvanced(prev => ({
+                    ...prev,
+                    is_live: false,
+                    allow_recipient_uploads: false,
+                    strip_exif: false,
+                    notify_first_view: false,
+                    notify_first_download: false,
+                    notify_recipient_upload: false,
+                    notify_expiry: true,
+                    webhook_url: '',
+                    view_mode: 'auto',
+                }));
+                setOpenCollab(false);
+                setOpenPrivacy(false);
                 break;
             case 'business':
-                // Password is left as-is; the sender can add one in Share Settings.
                 setOpts(prev => ({ ...prev, expirationVal: 7, expirationUnit: 'Days' }));
+                setAdvanced(prev => ({
+                    ...prev,
+                    is_live: false,
+                    allow_recipient_uploads: false,
+                    strip_exif: true,
+                    notify_first_view: true,
+                    notify_first_download: true,
+                    notify_recipient_upload: false,
+                    notify_expiry: true,
+                    view_mode: 'auto',
+                }));
+                setOpenCollab(false);
+                setOpenPrivacy(true);
                 break;
             case 'living':
-                // 0 = "always remains valid" in Share Settings.
-                // is_live is sent on /shares/init (see handleUpload).
                 setOpts(prev => ({ ...prev, expirationVal: 0, expirationUnit: 'Days' }));
+                setAdvanced(prev => ({
+                    ...prev,
+                    is_live: true,
+                    allow_recipient_uploads: false,
+                    strip_exif: false,
+                    notify_first_view: false,
+                    notify_first_download: false,
+                    notify_recipient_upload: false,
+                    notify_expiry: true,
+                    view_mode: 'auto',
+                }));
+                setOpenCollab(true);
+                setOpenPrivacy(false);
                 break;
             case 'request':
-                // TODO: wire to the reverse-upload (file request) API. For now only the expiry changes
-                // and the Name field gets a request-oriented placeholder.
                 setOpts(prev => ({ ...prev, expirationVal: 7, expirationUnit: 'Days' }));
+                setAdvanced(prev => ({
+                    ...prev,
+                    is_live: false,
+                    allow_recipient_uploads: true,
+                    strip_exif: false,
+                    notify_first_view: false,
+                    notify_first_download: false,
+                    notify_recipient_upload: true,
+                    notify_expiry: true,
+                    view_mode: 'list',
+                }));
+                setOpenCollab(true);
+                setOpenPrivacy(true);
                 break;
         }
     };
 
+    const collabActiveCount = [
+        advanced.is_live,
+        advanced.allow_recipient_uploads,
+        advanced.view_mode !== 'auto',
+    ].filter(Boolean).length;
+    const privacyActiveCount = [
+        advanced.strip_exif,
+        advanced.notify_first_view,
+        advanced.notify_first_download,
+        advanced.notify_recipient_upload,
+        !!advanced.webhook_url.trim(),
+    ].filter(Boolean).length;
+
     const presetSummary = (() => {
         const val = Number(options.expirationVal);
         const expiry = Number.isFinite(val) && val > 0
-            ? `Expires in ${val} ${getUnitLabel(val, options.expirationUnit).toLowerCase()}`
-            : 'Never expires';
-        return `${expiry} · ${options.password ? 'Password protected' : 'No password'}`;
+            ? `Verloopt over ${val} ${getUnitLabel(val, options.expirationUnit).toLowerCase()}`
+            : 'Verloopt nooit';
+        const bits = [
+            expiry,
+            options.password ? 'Wachtwoord' : 'Geen wachtwoord',
+            advanced.strip_exif ? 'EXIF strippen' : null,
+            advanced.is_live ? 'Levende map' : null,
+            advanced.allow_recipient_uploads ? 'Bestanden opvragen' : null,
+        ].filter(Boolean);
+        return bits.join(' · ');
     })();
 
     const openFilePicker = () => fileInputRef.current?.click();
@@ -594,6 +716,19 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
         clearUploadState();
         setPresetId(null);
         setBrowserPath('');
+        setOpenCollab(false);
+        setOpenPrivacy(false);
+        setAdvanced({
+            is_live: false,
+            allow_recipient_uploads: false,
+            view_mode: 'auto',
+            strip_exif: false,
+            webhook_url: '',
+            notify_first_view: false,
+            notify_first_download: false,
+            notify_recipient_upload: false,
+            notify_expiry: true,
+        });
         setOpts({
             name: '', password: '', recipients: '', message: '', customSlug: '',
             expirationVal: 1, expirationUnit: 'Weeks', maxDownloads: undefined
@@ -721,10 +856,12 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
                 <div className="pointer-events-none absolute inset-0 z-[1] rounded-2xl border-2 border-dashed border-neutral-800" aria-hidden />
                 <div className="pointer-events-none absolute inset-0 z-[2] rounded-2xl border-2 border-dashed border-primary-400 opacity-0 transition-opacity duration-300 ease-out group-hover:opacity-100" aria-hidden />
                 {/* 1. Invisible Click Overlay for File Upload - Acts as background click */}
-                <div
-                    className="absolute inset-0 z-[3] cursor-pointer"
-                    onClick={requestFilePick}
-                />
+                {presetId !== 'request' && (
+                    <div
+                        className="absolute inset-0 z-[3] cursor-pointer"
+                        onClick={requestFilePick}
+                    />
+                )}
 
                 {/* 2. Hidden Inputs */}
                 <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />
@@ -733,17 +870,39 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
 
                 {/* 3. Content - Pointer events none on text/icon so clicks fall through to overlay */}
                 <div className="relative z-10 pointer-events-none flex flex-col items-center p-6">
-                    <div className="bg-black p-3 md:p-4 rounded-full mb-3 md:mb-4 transition-transform duration-300 group-hover:scale-[1.03]"><Upload className="w-8 h-8 md:w-10 md:h-10 text-primary-400" /></div>
-                    <h2 className="text-xl font-bold tracking-tight text-white md:text-2xl mb-2">Upload files or folders</h2>
-                    <p className="text-sm md:text-base text-neutral-400 text-center max-w-sm">Drag files & folders here, or click to browse files.</p>
+                    <div className="bg-black p-3 md:p-4 rounded-full mb-3 md:mb-4 transition-transform duration-300 group-hover:scale-[1.03]">
+                        {presetId === 'request'
+                            ? <FileQuestion className="w-8 h-8 md:w-10 md:h-10 text-primary-400" />
+                            : <Upload className="w-8 h-8 md:w-10 md:h-10 text-primary-400" />}
+                    </div>
+                    <h2 className="text-xl font-bold tracking-tight text-white md:text-2xl mb-2">
+                        {presetId === 'request' ? 'Bestanden opvragen' : 'Upload files or folders'}
+                    </h2>
+                    <p className="text-sm md:text-base text-neutral-400 text-center max-w-sm">
+                        {presetId === 'request'
+                            ? 'Maak een link waarmee anderen bestanden naar jou kunnen sturen.'
+                            : 'Drag files & folders here, or click to browse files.'}
+                    </p>
                 </div>
 
                 {/* 4. Buttons - High Z-Index to catch their own clicks */}
                 <div className="relative z-20 flex gap-3 mt-0 pb-6 pointer-events-auto">
-                    <button type="button" onClick={(e) => { e.stopPropagation(); requestFilePick(); }} className="text-xs bg-neutral-800 hover:bg-neutral-700 text-white px-3 py-2 rounded-lg transition border border-neutral-700 cursor-pointer hover:border-primary-400">Select Files</button>
-                    <button type="button" onClick={(e) => { e.stopPropagation(); onPickFolder(); }} className="text-xs bg-neutral-800 hover:bg-neutral-700 text-white px-3 py-2 rounded-lg transition border border-neutral-700 flex items-center gap-2 cursor-pointer hover:border-primary-400"><FolderIcon className="w-3 h-3" /> Select Folder</button>
+                    {presetId === 'request' ? (
+                        <button
+                            type="button"
+                            onClick={(e) => { e.stopPropagation(); setShowSettings(true); }}
+                            className="text-xs bg-gradient-brand hover:brightness-90 text-white px-4 py-2 rounded-lg transition font-semibold cursor-pointer"
+                        >
+                            Link klaarzetten
+                        </button>
+                    ) : (
+                        <>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); requestFilePick(); }} className="text-xs bg-neutral-800 hover:bg-neutral-700 text-white px-3 py-2 rounded-lg transition border border-neutral-700 cursor-pointer hover:border-primary-400">Select Files</button>
+                            <button type="button" onClick={(e) => { e.stopPropagation(); onPickFolder(); }} className="text-xs bg-neutral-800 hover:bg-neutral-700 text-white px-3 py-2 rounded-lg transition border border-neutral-700 flex items-center gap-2 cursor-pointer hover:border-primary-400"><FolderIcon className="w-3 h-3" /> Select Folder</button>
+                        </>
+                    )}
                 </div>
-                {maxLimitLabel && (
+                {maxLimitLabel && presetId !== 'request' && (
                     <div className="mt-0 px-3 py-1 rounded-full bg-neutral-800 border border-neutral-700 text-xs text-neutral-400 font-medium group-hover:border-primary-400/30 group-hover:text-primary-200 mb-4 md:mb-0">
                         Max size: {maxLimitLabel}
                     </div>
@@ -751,7 +910,7 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
             </div>
             )}
 
-            {files.length > 0 && (
+            {files.length > 0 && presetId !== 'request' && (
                 <div className="mt-2 anim-slide bg-neutral-900 rounded-2xl border border-neutral-800 overflow-hidden shadow-xl">
                     <FileBrowser
                         items={files.filter(f => !f.cancelled || uploading)}
@@ -924,9 +1083,128 @@ export function UploadView({ active, onUploadSurfaceChange, registerReset }: Upl
                                     <datalist id="contacts">{contacts.map(c => <option key={c.id} value={c.email} />)}</datalist>
                                 </div>
 
+                                {/* Laag 3: progressive disclosure — collapsed unless a preset opens them */}
+                                <div className="space-y-2 pt-2 border-t border-neutral-800">
+                                    <button
+                                        type="button"
+                                        onClick={() => setOpenCollab(v => !v)}
+                                        className="w-full flex items-center justify-between text-left py-2 text-sm font-medium text-neutral-300 hover:text-white transition"
+                                    >
+                                        <span className="flex items-center gap-2">
+                                            Samenwerken & weergave
+                                            {collabActiveCount > 0 && (
+                                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-primary-950/50 text-primary-300 border border-primary-900">
+                                                    {collabActiveCount} actief
+                                                </span>
+                                            )}
+                                        </span>
+                                        <ChevronDown className={`w-4 h-4 transition-transform ${openCollab ? 'rotate-180' : ''}`} />
+                                    </button>
+                                    {openCollab && (
+                                        <div className="space-y-3 pb-2 pl-0.5">
+                                            <Checkbox
+                                                checked={advanced.is_live}
+                                                disabled={advanced.allow_recipient_uploads}
+                                                onChange={e => setAdvanced(a => ({
+                                                    ...a,
+                                                    is_live: e.target.checked,
+                                                    allow_recipient_uploads: e.target.checked ? false : a.allow_recipient_uploads,
+                                                }))}
+                                                label="Levende map (later bijwerken op dezelfde link)"
+                                            />
+                                            <Checkbox
+                                                checked={advanced.allow_recipient_uploads}
+                                                disabled={advanced.is_live}
+                                                onChange={e => {
+                                                    const on = e.target.checked;
+                                                    setAdvanced(a => ({
+                                                        ...a,
+                                                        allow_recipient_uploads: on,
+                                                        is_live: on ? false : a.is_live,
+                                                        notify_recipient_upload: on ? true : a.notify_recipient_upload,
+                                                    }));
+                                                    if (on) setPresetId('request');
+                                                }}
+                                                label="Ontvangers mogen uploaden (bestanden opvragen)"
+                                            />
+                                            <div>
+                                                <label className="label-form-compact">Weergavemodus</label>
+                                                <select
+                                                    className="input-field"
+                                                    value={advanced.view_mode}
+                                                    onChange={e => setAdvanced(a => ({
+                                                        ...a,
+                                                        view_mode: e.target.value as 'auto' | 'list' | 'gallery',
+                                                    }))}
+                                                >
+                                                    <option value="auto">Automatisch</option>
+                                                    <option value="list">Lijst</option>
+                                                    <option value="gallery">Fotogalerij</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    <button
+                                        type="button"
+                                        onClick={() => setOpenPrivacy(v => !v)}
+                                        className="w-full flex items-center justify-between text-left py-2 text-sm font-medium text-neutral-300 hover:text-white transition"
+                                    >
+                                        <span className="flex items-center gap-2">
+                                            Privacy & meldingen
+                                            {privacyActiveCount > 0 && (
+                                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-primary-950/50 text-primary-300 border border-primary-900">
+                                                    {privacyActiveCount} actief
+                                                </span>
+                                            )}
+                                        </span>
+                                        <ChevronDown className={`w-4 h-4 transition-transform ${openPrivacy ? 'rotate-180' : ''}`} />
+                                    </button>
+                                    {openPrivacy && (
+                                        <div className="space-y-3 pb-2 pl-0.5">
+                                            <Checkbox
+                                                checked={advanced.strip_exif}
+                                                onChange={e => setAdvanced(a => ({ ...a, strip_exif: e.target.checked }))}
+                                                label="Strip EXIF & locatiegegevens"
+                                            />
+                                            <Checkbox
+                                                checked={advanced.notify_first_view}
+                                                onChange={e => setAdvanced(a => ({ ...a, notify_first_view: e.target.checked }))}
+                                                label="Seintje bij eerste weergave"
+                                            />
+                                            <Checkbox
+                                                checked={advanced.notify_first_download}
+                                                onChange={e => setAdvanced(a => ({ ...a, notify_first_download: e.target.checked }))}
+                                                label="Seintje bij eerste download"
+                                            />
+                                            <Checkbox
+                                                checked={advanced.notify_recipient_upload}
+                                                onChange={e => setAdvanced(a => ({ ...a, notify_recipient_upload: e.target.checked }))}
+                                                label="Seintje bij ontvanger-upload"
+                                            />
+                                            <Checkbox
+                                                checked={advanced.notify_expiry}
+                                                onChange={e => setAdvanced(a => ({ ...a, notify_expiry: e.target.checked }))}
+                                                label="Herinnering 24 uur voor verlopen"
+                                            />
+                                            <div>
+                                                <label className="label-form-compact">Webhook URL (optioneel)</label>
+                                                <input
+                                                    className="input-field font-mono text-sm"
+                                                    type="url"
+                                                    placeholder="https://hooks.example.com/…"
+                                                    value={advanced.webhook_url}
+                                                    onChange={e => setAdvanced(a => ({ ...a, webhook_url: e.target.value }))}
+                                                />
+                                                <p className="text-[10px] text-neutral-500 mt-1">Alleen publieke https-hosts; private IPs vereisen WEBHOOK_ALLOWLIST.</p>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+
                                 <div className="flex justify-end gap-3 pt-4 border-t border-neutral-800">
                                     <button type="button" onClick={() => setShowSettings(false)} className="text-neutral-400 hover:text-white px-4 py-2 transition">Cancel</button>
-                                    <button type="button" onClick={requestSend} disabled={uploading} className="bg-gradient-brand hover:brightness-90 px-8 py-3 rounded-lg text-white font-bold transition btn-press shadow-lg shadow-primary-950/25">{finalizing ? 'Processing...' : uploading ? 'In progress...' : 'Send'}</button>
+                                    <button type="button" onClick={requestSend} disabled={uploading} className="bg-gradient-brand hover:brightness-90 px-8 py-3 rounded-lg text-white font-bold transition btn-press shadow-lg shadow-primary-950/25">{finalizing ? 'Processing...' : uploading ? 'In progress...' : (presetId === 'request' ? 'Link maken' : 'Send')}</button>
                                 </div>
                             </motion.div>
                         </motion.div>
