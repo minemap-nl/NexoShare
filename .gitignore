@@ -55,3 +55,7 @@ RELEASE_NOTES.md
 **/.snyk
 .dccache
 **/.dccache
+
+# Backend and frontend use bun.lock exclusively (CI & Docker)
+backend/package-lock.json
+frontend/package-lock.json

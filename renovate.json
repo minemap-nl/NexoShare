@@ -32,6 +32,16 @@
         "backend/package.json"
       ],
       "enabled": false
+    },
+    {
+      "description": "Keep @peculiar/asn1-* on v2.x for compatibility with @simplewebauthn/server@14 and @peculiar/x509@2 (v3 is ESM-only and drops asn1js)",
+      "matchPackageNames": [
+        "/^@peculiar\\/asn1-/"
+      ],
+      "matchFileNames": [
+        "backend/package.json"
+      ],
+      "allowedVersions": "<3"
     }
   ]
 }
