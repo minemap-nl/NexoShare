@@ -51,6 +51,12 @@ export async function mountSilurusDocx(opts: MountSilurusDocxOptions): Promise<P
         progressiveLayout: mode === 'worker-progressive',
         enableZoom: true,
         refitOnResize: true,
+        // Transparent DOM text overlay for native select/copy (Carlito/Caladea metrics).
+        enableTextSelection: true,
+        findHighlightColors: {
+            match: 'rgba(13, 148, 136, 0.35)',
+            active: 'rgba(45, 212, 191, 0.55)',
+        },
         // Markup view so tracked changes remain visible in preview (final-only hides deletions).
         showTrackedChanges: true,
         onVisiblePageChange(_i, availablePages, layoutComplete) {

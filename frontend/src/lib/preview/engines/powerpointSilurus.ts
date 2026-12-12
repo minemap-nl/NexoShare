@@ -119,6 +119,11 @@ export async function mountSilurusPptx(
         const viewer = PptxScrollViewer.fromPresentation(host, presentation, {
             enableZoom: true,
             refitOnResize: true,
+            enableTextSelection: true,
+            findHighlightColors: {
+                match: 'rgba(13, 148, 136, 0.35)',
+                active: 'rgba(45, 212, 191, 0.55)',
+            },
             hiddenSlideMode: opts.hiddenSlideMode ?? 'skip',
             onPartFailure: (f) => {
                 const info = {

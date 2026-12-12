@@ -48,6 +48,8 @@ export async function mountSilurusXlsx(opts: MountSilurusXlsxOptions): Promise<P
     host.setAttribute('data-preview-engine', 'silurus-xlsx');
     opts.container.appendChild(host);
 
+    // Chrome theming via CSS vars on the host (see index.css --ooxml-xlsx-chrome-*).
+    // Silurus has no public dark-theme API beyond those vars + showZoomSlider.
     const viewer = new XlsxViewer(host, {
         fonts: [fontSource],
         resourceLimits: {
@@ -58,6 +60,7 @@ export async function mountSilurusXlsx(opts: MountSilurusXlsxOptions): Promise<P
             maxRows,
             maxCells: opts.maxCells ?? Math.min(2_000_000, maxRows * 64),
         },
+        showZoomSlider: true,
     });
 
     try {

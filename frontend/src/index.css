@@ -56,6 +56,20 @@
   --shadow-glow-primary: 0 12px 40px -12px rgba(13, 148, 136, 0.35);
 }
 
+/* Silurus XlsxViewer chrome (sheet tabs + zoom) — Nexo Share dark shell tokens.
+   Silurus reads these from the viewer wrapper via getComputedStyle (inherits). */
+[data-preview-engine="silurus-xlsx"] {
+  --ooxml-xlsx-chrome-background: #18181b;
+  --ooxml-xlsx-chrome-surface: #27272a;
+  --ooxml-xlsx-chrome-surface-muted: #3f3f46;
+  --ooxml-xlsx-chrome-text: #f4f4f5;
+  --ooxml-xlsx-chrome-text-muted: #a1a1aa;
+  --ooxml-xlsx-chrome-border: #3f3f46;
+  --ooxml-xlsx-chrome-selection-background: rgba(13, 148, 136, 0.35);
+  --ooxml-xlsx-chrome-accent: #0d9488;
+  font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+}
+
 @layer base {
   html {
     @apply antialiased;
