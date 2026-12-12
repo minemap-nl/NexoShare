@@ -10,7 +10,6 @@ const demoUser = {
 
 const defaultConfig = {
     appName: 'Nexo Share E2E',
-    brandPrimary: '#0d9488',
     featureLiveShares: true,
     featureReverseEmbed: true,
     featureReadableSlugs: true,
@@ -26,6 +25,7 @@ const defaultConfig = {
     clamavEnabled: false,
     setupCompleted: true,
     require2FA: false,
+    disableSilurusPreview: false,
 };
 
 function json(data: unknown, status = 200) {

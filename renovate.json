@@ -32,6 +32,21 @@
         "backend/package.json"
       ],
       "enabled": false
+    },
+    {
+      "description": "Silurus OOXML is 0.x with frequent breaking changes — pin & manual review only",
+      "matchPackageNames": [
+        "@silurus/ooxml",
+        "@silurus/ooxml-legacy-office",
+        "@silurus/ooxml-opendocument"
+      ],
+      "matchFileNames": [
+        "frontend/package.json"
+      ],
+      "groupName": "silurus-ooxml",
+      "groupSlug": "silurus-ooxml",
+      "automerge": false,
+      "schedule": ["before 9am on Monday"]
     }
   ]
 }

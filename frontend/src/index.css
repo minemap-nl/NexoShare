@@ -1,5 +1,42 @@
 @import "tailwindcss";
 
+/* Self-hosted Plus Jakarta Sans (no fonts.googleapis.com / gstatic egress). */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-Regular.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-Medium.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-SemiBold.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-Bold.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-Italic.woff2") format("woff2");
+}
+
 @theme {
   --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
 
@@ -82,40 +119,39 @@
 }
 
 @layer utilities {
-  /**
-   * Brand gradient. Defaults: 3% #23736B, 27% #0BA07D, 46% #14A789, 82% #047A83.
-   * Custom accent (Config > Branding) sets --brand-primary / --brand-gradient-* via applyBrandCssVariables().
-   * --brand-primary-fg is the auto-contrast text colour (black/white).
-   */
+  /* Fixed Nexo Share brand gradient (teal family). */
   .bg-gradient-brand {
-    background-color: var(--brand-primary, #23736b);
+    background-color: #23736b;
     background-image: linear-gradient(
       135deg,
-      var(--brand-gradient-start, #23736b) 0%,
-      var(--brand-gradient-start, #23736b) 3%,
-      var(--brand-primary, #0ba07d) 27%,
-      var(--brand-gradient-mid, #14a789) 46%,
-      var(--brand-gradient-end, #047a83) 82%,
-      var(--brand-gradient-end, #047a83) 100%
+      #23736b 0%,
+      #23736b 3%,
+      #0ba07d 27%,
+      #14a789 46%,
+      #047a83 82%,
+      #047a83 100%
     );
     background-repeat: no-repeat;
     background-size: 100% 100%;
-    color: var(--brand-primary-fg, #ffffff) !important;
+    color: #ffffff !important;
+  }
+  .bg-gradient-brand:hover {
+    filter: brightness(0.97);
   }
   .bg-gradient-brand-tr {
-    background-color: var(--brand-primary, #23736b);
+    background-color: #23736b;
     background-image: linear-gradient(
       to top right,
-      var(--brand-gradient-start, #23736b) 0%,
-      var(--brand-gradient-start, #23736b) 3%,
-      var(--brand-primary, #0ba07d) 27%,
-      var(--brand-gradient-mid, #14a789) 46%,
-      var(--brand-gradient-end, #047a83) 82%,
-      var(--brand-gradient-end, #047a83) 100%
+      #23736b 0%,
+      #23736b 3%,
+      #0ba07d 27%,
+      #14a789 46%,
+      #047a83 82%,
+      #047a83 100%
     );
     background-repeat: no-repeat;
     background-size: 100% 100%;
-    color: var(--brand-primary-fg, #ffffff) !important;
+    color: #ffffff !important;
   }
   /* Demo: server-enforced settings — no highlighting (legacy demo UX) */
   .demo-server-locked,

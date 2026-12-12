@@ -1,53 +1,164 @@
-import React, { useState, useEffect } from 'react';
-import mammoth from 'mammoth';
-import { Loader2 } from 'lucide-react';
-import DOMPurify from 'dompurify';
+import React, { useEffect, useRef, useState } from 'react';
+import { fileExtension } from '../../lib/previewFileType';
+import { PREVIEW_MAX_BYTES } from '../../lib/preview/caps';
+import { fetchPreviewBytes } from '../../lib/preview/fetchPreviewBytes';
+import { PreviewCapError, PreviewFetchError } from '../../lib/preview/types';
+import { mountSilurusDocx } from '../../lib/preview/engines/wordSilurus';
+import { prefetchSilurusDocx } from '../../lib/preview/prefetchSilurus';
+import {
+    isSilurusRuntimeFailure,
+    SILURUS_RUNTIME_FAIL_MESSAGE,
+} from '../../lib/preview/silurusRuntime';
+import { gateOfficePreview, LEGACY_DOC_MESSAGE } from '../../lib/preview/officePreviewGate';
+import { useAppConfig } from '../../context/AppConfigContext';
+import { PreviewError, PreviewLoading } from './PreviewStatus';
 
 interface WordPreviewProps {
     file: File | Blob | string;
+    knownSizeBytes?: number;
+    onDownload?: () => void;
 }
 
-const WordPreview: React.FC<WordPreviewProps> = ({ file }) => {
-    const [html, setHtml] = useState<string | null>(null);
+/**
+ * Production Word preview: Silurus DocxScrollViewer + fitWidth.
+ * docx-preview is never imported here.
+ */
+const WordPreview: React.FC<WordPreviewProps> = ({ file, knownSizeBytes, onDownload }) => {
+    const { config } = useAppConfig();
+    const hostRef = useRef<HTMLDivElement>(null);
+    const destroyRef = useRef<(() => void) | null>(null);
     const [loading, setLoading] = useState(true);
+    const [progress, setProgress] = useState<number | null>(null);
+    const [elapsedSec, setElapsedSec] = useState(0);
     const [error, setError] = useState<string | null>(null);
+    const [legacy, setLegacy] = useState(false);
+    const [ready, setReady] = useState(false);
 
     useEffect(() => {
+        prefetchSilurusDocx('intent');
+    }, []);
+
+    useEffect(() => {
+        if (!loading) return;
+        const started = performance.now();
+        setElapsedSec(0);
+        const id = window.setInterval(() => {
+            setElapsedSec(Math.floor((performance.now() - started) / 1000));
+        }, 250);
+        return () => clearInterval(id);
+    }, [loading]);
+
+    useEffect(() => {
+        const ac = new AbortController();
         const load = async () => {
+            setLoading(true);
+            setError(null);
+            setLegacy(false);
+            setReady(false);
+            setProgress(null);
+            destroyRef.current?.();
+            destroyRef.current = null;
+            hostRef.current?.replaceChildren();
+
             try {
-                let arrayBuffer;
-                if (typeof file === 'string') {
-                    const res = await fetch(file, { credentials: 'include' });
-                    if (!res.ok) {
-                        if (res.status === 401 || res.status === 403) {
-                            throw new Error("Access Denied: You don't have permission to view this file.");
-                        }
-                        throw new Error(`Failed to load file: ${res.status} ${res.statusText}`);
-                    }
-                    arrayBuffer = await res.arrayBuffer();
-                } else {
-                    arrayBuffer = await file.arrayBuffer();
+                const nameHint = typeof file === 'string' ? file : (file as File).name || '';
+                const ext = fileExtension(nameHint);
+                if (ext === 'doc') {
+                    setLegacy(true);
+                    return;
                 }
 
-                const result = await mammoth.convertToHtml({ arrayBuffer });
-                const cleanHtml = DOMPurify.sanitize(result.value);
-                setHtml(cleanHtml);
+                const killed = gateOfficePreview({
+                    fileName: nameHint || 'document.docx',
+                    kind: 'word',
+                    config,
+                });
+                if (!killed.ok) {
+                    setError(killed.message);
+                    return;
+                }
+
+                const bytes = await fetchPreviewBytes({
+                    source: file,
+                    maxBytes: PREVIEW_MAX_BYTES.word,
+                    knownSizeBytes,
+                    signal: ac.signal,
+                    onProgress: (loaded, total) => {
+                        if (total && total > 0) setProgress(loaded / total);
+                        else setProgress(null);
+                    },
+                });
+                if (ac.signal.aborted) return;
+
+                const gated = gateOfficePreview({
+                    fileName: nameHint || 'document.docx',
+                    kind: 'word',
+                    bytes,
+                    config,
+                });
+                if (!gated.ok) {
+                    setError(gated.message);
+                    return;
+                }
+
+                if (!hostRef.current) return;
+                const controls = await mountSilurusDocx({
+                    container: hostRef.current,
+                    bytes,
+                    signal: ac.signal,
+                });
+                if (ac.signal.aborted) {
+                    controls.destroy();
+                    return;
+                }
+                destroyRef.current = controls.destroy;
+                setReady(true);
             } catch (e) {
-                console.error(e);
-                setError("Failed to parse Word document.");
+                if (ac.signal.aborted) return;
+                if (e instanceof PreviewCapError || e instanceof PreviewFetchError) {
+                    setError(e.message);
+                } else if (isSilurusRuntimeFailure(e)) {
+                    setError(SILURUS_RUNTIME_FAIL_MESSAGE);
+                } else {
+                    console.error(e);
+                    setError(e instanceof Error ? e.message : 'Failed to open Word document.');
+                }
             } finally {
-                setLoading(false);
+                if (!ac.signal.aborted) setLoading(false);
             }
         };
-        load();
-    }, [file]);
+        void load();
+        return () => {
+            ac.abort();
+            destroyRef.current?.();
+            destroyRef.current = null;
+        };
+    }, [file, knownSizeBytes, config]);
 
-    if (loading) return <div className="flex justify-center items-center h-full"><Loader2 className="w-8 h-8 animate-spin text-primary-400" /></div>;
-    if (error) return <div className="flex justify-center items-center h-full text-red-400">{error}</div>;
+    if (legacy) {
+        return <PreviewError message={LEGACY_DOC_MESSAGE} onDownload={onDownload} />;
+    }
 
     return (
-        <div className="h-full w-full bg-white rounded-xl overflow-auto p-8 custom-scrollbar">
-            <div className="prose max-w-none text-black" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html || '') }} />
+        <div className="relative h-full w-full overflow-hidden rounded-xl bg-[#525659]">
+            {(loading || error) && (
+                <div className="absolute inset-0 z-10 bg-neutral-950/90">
+                    {loading && (
+                        <PreviewLoading
+                            label="Loading document…"
+                            progress={progress}
+                            elapsedSec={elapsedSec}
+                            onDownload={onDownload}
+                        />
+                    )}
+                    {!loading && error && <PreviewError message={error} onDownload={onDownload} />}
+                </div>
+            )}
+            <div
+                ref={hostRef}
+                className={`h-full w-full ${ready && !error ? '' : 'invisible'}`}
+                data-testid="word-preview-host"
+            />
         </div>
     );
 };

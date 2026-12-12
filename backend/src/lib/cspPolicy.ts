@@ -8,8 +8,6 @@ const CLOUDFLARE_INSIGHTS = [
     'https://static.cloudflareinsights.com',
 ] as const;
 
-const GOOGLE_FONTS = ['https://fonts.googleapis.com', 'https://fonts.gstatic.com'] as const;
-
 const BLOCKED_URL_SCHEMES = /^(javascript|data|vbscript|file):/i;
 
 export type CspPolicyOptions = {
@@ -116,7 +114,6 @@ export function buildContentSecurityPolicy(options: CspPolicyOptions = {}): stri
     const connectSrc = uniqueSources([
         "'self'",
         ...CLOUDFLARE_INSIGHTS,
-        ...GOOGLE_FONTS,
         ...brandingOrigins,
         ...envExtras,
     ]);
@@ -124,12 +121,17 @@ export function buildContentSecurityPolicy(options: CspPolicyOptions = {}): stri
     // Favicon via <link rel="icon"> is governed by default-src (not img-src).
     const defaultSrc = uniqueSources(["'self'", ...brandingOrigins, ...envExtras]);
 
-    const styleSrc = uniqueSources(["'self'", "'unsafe-inline'", ...GOOGLE_FONTS]);
-    const fontSrc = uniqueSources(["'self'", 'data:', ...GOOGLE_FONTS]);
+    // Fonts are self-hosted under /fonts (Plus Jakarta + Office substitutes).
+    const styleSrc = uniqueSources(["'self'", "'unsafe-inline'"]);
+    const fontSrc = uniqueSources(["'self'", 'data:']);
 
     const directives = [
         `default-src ${defaultSrc.join(' ')}`,
-        `script-src 'self' 'unsafe-inline' ${CLOUDFLARE_INSIGHTS.join(' ')}`,
+        // 'wasm-unsafe-eval': required for WebAssembly.compile/instantiate (Silurus OOXML, libarchive-wasm).
+        // No new remote script hosts — keep Cloudflare Insights as the only third-party script origin.
+        `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' ${CLOUDFLARE_INSIGHTS.join(' ')}`,
+        // Silurus OOXML creates module workers from blob: URLs (empirical: blocked under worker-src 'self' only).
+        "worker-src 'self' blob:",
         `style-src ${styleSrc.join(' ')}`,
         "img-src 'self' data: blob: https:",
         `connect-src ${connectSrc.join(' ')}`,

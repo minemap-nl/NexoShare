@@ -20,6 +20,11 @@ export default defineConfig(({ mode }) => {
         '@nexoshare/shared': path.resolve(__dirname, '../shared/src/index.ts'),
       },
     },
+    // @silurus/ooxml ships real .wasm via new URL(..., import.meta.url). Vite 7+
+    // dep optimizer can break that path in dev — exclude so assets resolve correctly.
+    optimizeDeps: {
+      exclude: ['@silurus/ooxml'],
+    },
     server: {
       fs: {
         // Allow serving the sibling ../shared workspace package in dev.
@@ -35,6 +40,21 @@ export default defineConfig(({ mode }) => {
           target: proxyTarget,
           changeOrigin: true,
           secure: false,
+        },
+      },
+    },
+    build: {
+      // Keep Office/archive engines in named chunks for size measurement & lazy loading.
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('@silurus/ooxml')) return 'preview-silurus';
+            if (id.includes('docx-preview')) return 'preview-docx-preview';
+            if (id.includes('node_modules/xlsx')) return 'preview-xlsx';
+            if (id.includes('node_modules/jszip')) return 'preview-jszip';
+            if (id.includes('node_modules/@aiden0z/pptx-renderer')) return 'preview-pptx-renderer';
+            return undefined;
+          },
         },
       },
     },

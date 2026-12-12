@@ -4,7 +4,8 @@ import { X, Check, AlertTriangle, Info } from 'lucide-react';
 import FilePreviewModal from '../components/preview/FilePreviewModal';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import { backdropVariants, modalTransition, panelVariants, springSnappy, toastVariants } from '../lib/motionPresets';
-import type { Toast, ToastType, UIContextType } from '../types/ui';
+import type { PreviewItem, PreviewOptions, Toast, ToastType, UIContextType } from '../types/ui';
+import { resolvePreviewItemSize, resolvePreviewKnownSize } from '../lib/preview/previewKnownSize';
 
 const UIContext = createContext<UIContextType | null>(null);
 
@@ -16,6 +17,10 @@ export function UIProvider({ children }: { children: React.ReactNode }) {
     const [previewFile, setPreviewFile] = useState<File | Blob | string | null>(null);
     const [previewName, setPreviewName] = useState<string>('');
     const [previewType, setPreviewType] = useState<string | undefined>(undefined);
+    const [previewSubtitle, setPreviewSubtitle] = useState<string | undefined>(undefined);
+    const [previewSizeBytes, setPreviewSizeBytes] = useState<number | undefined>(undefined);
+    const [previewItems, setPreviewItems] = useState<PreviewItem[] | undefined>(undefined);
+    const [previewIndex, setPreviewIndex] = useState<number>(0);
 
     const removeToast = useCallback((id: number) => {
         setToasts(prev => prev.filter(t => t.id !== id));
@@ -40,16 +45,45 @@ export function UIProvider({ children }: { children: React.ReactNode }) {
         setConfirmCallback(null);
     };
 
-    const preview = useCallback((file: File | Blob | string, name: string, type?: string) => {
+    const preview = useCallback((file: File | Blob | string, name: string, type?: string, options?: PreviewOptions) => {
         setPreviewFile(file);
         setPreviewName(name);
         setPreviewType(type);
+        setPreviewSubtitle(options?.subtitle);
+        setPreviewSizeBytes(resolvePreviewKnownSize(file, options));
+        if (options?.items && options.items.length > 0) {
+            const idx = Math.max(0, Math.min(options.index ?? 0, options.items.length - 1));
+            setPreviewItems(options.items);
+            setPreviewIndex(idx);
+        } else {
+            setPreviewItems(undefined);
+            setPreviewIndex(0);
+        }
+    }, []);
+
+    const handleSelectPreviewIndex = useCallback((nextIndex: number) => {
+        setPreviewItems(items => {
+            if (!items || items.length === 0) return items;
+            const clamped = ((nextIndex % items.length) + items.length) % items.length;
+            const target = items[clamped];
+            setPreviewIndex(clamped);
+            setPreviewFile(target.file);
+            setPreviewName(target.name);
+            setPreviewType(target.type);
+            setPreviewSubtitle(target.subtitle);
+            setPreviewSizeBytes(resolvePreviewItemSize(target));
+            return items;
+        });
     }, []);
 
     const closePreview = useCallback(() => {
         setPreviewFile(null);
         setPreviewName('');
         setPreviewType(undefined);
+        setPreviewSubtitle(undefined);
+        setPreviewSizeBytes(undefined);
+        setPreviewItems(undefined);
+        setPreviewIndex(0);
     }, []);
 
     const cancelConfirm = useCallback(() => {
@@ -128,6 +162,11 @@ export function UIProvider({ children }: { children: React.ReactNode }) {
                         file={previewFile}
                         name={previewName}
                         type={previewType}
+                        sizeBytes={previewSizeBytes}
+                        subtitle={previewSubtitle}
+                        itemsCount={previewItems?.length}
+                        currentIndex={previewItems ? previewIndex : undefined}
+                        onNavigateIndex={previewItems && previewItems.length > 1 ? handleSelectPreviewIndex : undefined}
                         onClose={closePreview}
                     />
                 )}

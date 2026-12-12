@@ -36,15 +36,24 @@ describe('cspPolicy', () => {
         expect(csp).toContain('connect-src');
         expect(csp).toContain('default-src');
         expect(csp).toContain('https://audio.famretera.nl');
-        expect(csp).toContain('https://fonts.googleapis.com');
-        expect(csp).toContain('https://fonts.gstatic.com');
+        expect(csp).not.toContain('https://fonts.googleapis.com');
+        expect(csp).not.toContain('https://fonts.gstatic.com');
+        expect(csp).toContain("font-src 'self' data:");
         expect(csp).toContain("img-src 'self' data: blob: https:");
     });
 
-    test('buildContentSecurityPolicy without branding still allows Google Fonts', () => {
+    test('buildContentSecurityPolicy without branding keeps fonts self-hosted only', () => {
         const csp = buildContentSecurityPolicy({ brandingUrls: [] });
-        expect(csp).toContain('https://fonts.googleapis.com');
+        expect(csp).not.toContain('https://fonts.googleapis.com');
+        expect(csp).not.toContain('https://fonts.gstatic.com');
+        expect(csp).toContain("font-src 'self' data:");
         expect(csp).not.toContain('https://audio.famretera.nl');
+    });
+
+    test('includes wasm-unsafe-eval and worker-src self+blob for Silurus WASM viewers', () => {
+        const csp = buildContentSecurityPolicy();
+        expect(csp).toContain("'wasm-unsafe-eval'");
+        expect(csp).toContain("worker-src 'self' blob:");
     });
 
     test("default CSP includes frame-ancestors 'none'", () => {
