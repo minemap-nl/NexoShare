@@ -1,116 +1,82 @@
 <a id="readme-top"></a>
 
-<br />
 <div align="center">
   <a href="https://nexoshare.nl">
-    <img src="./frontend/public/logo.svg" alt="Nexo Share Logo" width="120" />
+    <img src="./frontend/public/logo.svg" alt="Nexo Share" width="96" />
   </a>
 
-  <h3 align="center">Nexo Share</h3>
+  <h1>Nexo Share</h1>
 
-  <p align="center">
-    A powerful, self-hosted, and secure file-sharing platform.<br />
-    Share large files securely with password protection, expiration dates, and 2FA support.
-    <br /><br />
-    <a href="https://nexoshare.nl"><strong>View Demo & More Info »</strong></a>
-    <br /><br />
-    <a href="https://github.com/minemap-nl/nexoshare/issues/new?labels=bug&template=bug-report---.md">Report Bug</a>
-    &middot;
-    <a href="https://github.com/minemap-nl/nexoshare/issues/new?labels=enhancement&template=feature-request---.md">Request Feature</a>
+  <p>
+    <strong>Self-hosted file sharing you control</strong> — secure transfers, reverse uploads, and in-browser Office preview.
+  </p>
+
+  <p>
+    <a href="https://github.com/minemap-nl/nexoshare/stargazers"><img src="https://img.shields.io/github/stars/minemap-nl/nexoshare?style=flat-square" alt="Stars" /></a>
+    <a href="https://github.com/minemap-nl/nexoshare/network/members"><img src="https://img.shields.io/github/forks/minemap-nl/nexoshare?style=flat-square" alt="Forks" /></a>
+    <a href="https://github.com/minemap-nl/nexoshare/issues"><img src="https://img.shields.io/github/issues/minemap-nl/nexoshare?style=flat-square" alt="Issues" /></a>
+    <a href="https://github.com/minemap-nl/nexoshare/releases"><img src="https://img.shields.io/github/v/release/minemap-nl/nexoshare?style=flat-square" alt="Release" /></a>
+    <a href="https://github.com/minemap-nl/nexoshare/blob/main/LICENSE"><img src="https://img.shields.io/github/license/minemap-nl/nexoshare?style=flat-square" alt="License: MIT" /></a>
+    <img src="https://img.shields.io/badge/deploy-Docker-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker" />
+  </p>
+
+  <p>
+    <a href="https://nexoshare.nl"><strong>Website</strong></a>
+    ·
+    <a href="https://demo-nexoshare.famretera.nl"><strong>Live demo</strong></a>
+    ·
+    <a href="https://github.com/minemap-nl/nexoshare/releases"><strong>Releases</strong></a>
+    ·
+    <a href="https://github.com/minemap-nl/nexoshare/issues/new/choose"><strong>Report an issue</strong></a>
   </p>
 </div>
 
----
-
-<details>
-<summary><strong>Table of Contents</strong></summary>
-<ol>
-  <li>
-    <a href="#about-the-project">About The Project</a>
-    <ul>
-      <li><a href="#screenshots">Screenshots</a></li>
-      <li><a href="#built-with">Built With</a></li>
-    </ul>
-  </li>
-  <li><a href="#key-features">Key Features</a></li>
-  <li>
-    <a href="#getting-started">Getting Started</a>
-    <ul>
-      <li><a href="#prerequisites">Prerequisites</a></li>
-      <li><a href="#installation-docker">Installation (Docker)</a></li>
-    </ul>
-  </li>
-  <li><a href="#usage">Usage</a></li>
-  <li><a href="#license">License</a></li>
-  <li><a href="#contact">Contact</a></li>
-</ol>
-</details>
-
----
-
-## About The Project
-
-**Nexo Share** is designed as a secure alternative to public file transfer services. It allows you to host your own file-sharing platform while retaining full control over your data.
-
-Unlike many standard open-source solutions, Nexo Share focuses heavily on security-first features such as **(mandatory) 2FA**, **passkey authentication**, and **ClamAV virus scanning**, while still offering user-friendly workflows like **Reverse Shares** that allow external users to send files to you without creating an account.
-
-### Screenshots
+<br />
 
 <div align="center">
-  <img src="./screenshots/screenshot1.png" alt="Dashboard Screenshot" width="45%" />
-  <img src="./screenshots/screenshot2.png" alt="Sharing Screenshot" width="45%" />
-  <br/>
-  <img src="./screenshots/screenshot3.png" alt="Admin Screenshot" width="45%" />
-  <img src="./screenshots/screenshot4.png" alt="Mobile Screenshot" width="45%" />
+  <img src="./screenshots/screenshot1.png" alt="Nexo Share dashboard" width="48%" />
+  <img src="./screenshots/screenshot2.png" alt="Share view" width="48%" />
 </div>
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+<br />
 
-### Built With
+## Why Nexo Share?
 
-* [React][react-url]
-* [TypeScript][typescript-url]
-* [Bun][bun-url]
-* [Express][express-url]
-* [PostgreSQL][postgresql-url]
-* [Docker][docker-url]
+Public file-transfer services are convenient — until compliance, retention, or trust get in the way. **Nexo Share** runs on your infrastructure so uploads, downloads, and previews stay under your policies.
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+Built for teams that need **strong auth**, **virus scanning**, and **guest drop-off links**, without giving up a polished UI.
 
----
+## Features
 
-## Key Features
+| Area | What you get |
+| --- | --- |
+| **Sharing** | Password-protected links, expiry, download limits, smart share text / native share sheet |
+| **Large files** | Resumable chunked uploads (TUS), folder uploads, background ZIP cache |
+| **Reverse shares** | Guests upload to you — no account required |
+| **Security** | Mandatory 2FA (TOTP), passkeys, ClamAV scanning, SSO (OIDC) |
+| **Preview** | In-browser DOCX / XLSX / PPTX; spreadsheet recalc is **session-only** (never written back to the share) |
+| **Admin** | Users, branding, SMTP, audit-friendly settings |
 
-* **🔒 Secure Sharing** — Password-protected shares with automatic expiration and editable download limits.
-* **📂 Chunked Uploads** — Reliably upload very large files and folders (limited only by server storage).
-* **📦 Prebuilt ZIP Cache** — Background ZIP generation for faster share downloads (`SHARE_ZIPS_DIR`).
-* **📤 Smart Share** — Copy a ready-to-send message (or use the native share sheet on mobile).
-* **🔄 Reverse Shares** — Public drop-off links that allow guests to securely upload files to you.
-* **🛡️ Advanced Security**
-  * Two-Factor Authentication (TOTP)
-  * Passkey support (Face ID, Touch ID, Windows Hello)
-  * ClamAV virus scanning (always on for reverse shares; optional for internal shares)
-* **🔑 SSO Support** — OpenID Connect (OIDC) with optional admin groups (authoritative when set; skipped when empty).
-* **📑 Office preview** — In-browser DOCX / XLSX / PPTX with spreadsheet session-only recalculations.
-* **⚙️ Admin Dashboard** — Manage users, global settings, SMTP configuration, and audit logs.
+## Quick start
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+**Requirements:** Docker + Docker Compose.
 
----
+```sh
+mkdir nexoshare && cd nexoshare
+# Create docker-compose.yml (see below), then:
+docker compose up -d
+```
 
-## Getting Started
+Open **http://localhost:3000**
 
-The recommended way to install **Nexo Share** is via **Docker**.
+| | |
+| --- | --- |
+| Default admin | `admin@nexoshare.nl` / `admin123` |
 
-### Prerequisites
+> Change these credentials immediately after first login.
 
-* **Docker** and **Docker Compose** installed on your server.
-
-### Installation (Docker)
-
-1. Create a directory for the project and navigate into it.
-2. Create a file named `docker-compose.yml`.
-3. Paste the following configuration:
+<details>
+<summary><strong>Full <code>docker-compose.yml</code></strong></summary>
 
 ```yaml
 services:
@@ -136,16 +102,8 @@ services:
       APP_LOCALE: en-GB
       CLAMAV_HOST: clamav
       CLAMAV_PORT: 3310
-      # Optional: prebuilt share ZIP cache (default: $UPLOAD_DIR/share_zips)
-      # SHARE_ZIPS_DIR: /app/backend/uploads/share_zips
-      # Optional: extra CSP connect-src / default-src origins (comma-separated)
-      # CSP_EXTRA_CONNECT_ORIGINS: https://analytics.example.com
-      # Optional: comma-separated hostnames allowed as private/custom webhook targets
-      # WEBHOOK_ALLOWLIST: hooks.internal.example
-      # Optional: space-separated CSP frame-ancestors for /embed/:id (default: *)
-      # EMBED_FRAME_ANCESTORS: "https://portal.example.com"
-      # Optional: kill-switch to disable client-side Silurus Office preview (DOCX/XLSX/PPTX)
-      # DISABLE_SILURUS_PREVIEW: "1"
+      # Optional: SHARE_ZIPS_DIR, WEBHOOK_ALLOWLIST, EMBED_FRAME_ANCESTORS,
+      # CSP_EXTRA_CONNECT_ORIGINS, DISABLE_SILURUS_PREVIEW=1
     volumes:
       - ./uploads:/app/backend/uploads
     depends_on:
@@ -175,9 +133,7 @@ services:
     container_name: nexoshare_clamav
     restart: unless-stopped
     environment:
-      # Align StreamMaxLength with Settings → Max Virus Scan File Size
       - CLAMD_CONF_StreamMaxLength=25M
-      # Archive / zip-bomb limits (see also Settings → Security in the app)
       - CLAMD_CONF_MaxScanSize=100M
       - CLAMD_CONF_MaxFileSize=50M
       - CLAMD_CONF_MaxFiles=10000
@@ -193,83 +149,34 @@ services:
       - ./clamav:/var/lib/clamav
 ```
 
+</details>
 
-See [GitHub Releases](https://github.com/minemap-nl/nexoshare/releases) for v1.08 changes.
+Images: [`ghcr.io/minemap-nl/nexoshare`](https://github.com/minemap-nl/nexoshare/pkgs/container/nexoshare) · changelog on [Releases](https://github.com/minemap-nl/nexoshare/releases).
 
-4. Start the stack:
+## Screenshots
 
-```sh
-docker compose up -d
-```
+<div align="center">
+  <img src="./screenshots/screenshot3.png" alt="Admin settings" width="45%" />
+  <img src="./screenshots/screenshot4.png" alt="Mobile" width="45%" />
+  <br />
+  <img src="./screenshots/screenshot5.png" alt="Upload" width="45%" />
+  <img src="./screenshots/screenshot6.png" alt="Gallery" width="45%" />
+</div>
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+## Stack
 
----
+React · TypeScript · Bun · Express · PostgreSQL · Docker · ClamAV · Silurus (Office preview)
 
-## Usage
+## Contributing
 
-Once the containers are running, open:
-
-```
-http://localhost:3000
-```
-
-(or your configured domain).
-
-### First-Time Setup
-
-On first startup, database tables are created automatically. If no users exist, a default admin account is created:
-
-* **Email:** `admin@nexoshare.nl`
-* **Password:** `admin123`
-
-> ⚠️ **Important:** Log in immediately and change these credentials.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
----
+Issues and pull requests are welcome. Please open an issue for larger changes so we can align on direction first.
 
 ## License
 
-**Source Available – MIT with Commons Clause**
-
-This project is licensed under the **MIT License** with the **Commons Clause** condition.
-
-* ✅ You may use, copy, modify, and distribute this software for personal or internal business use.
-* ✅ You may use this software to share files with clients or partners as part of normal business operations.
-* ❌ You may **not** sell this software or offer it as a commercial SaaS product where the primary value comes from the software itself.
-
-See the `LICENSE` file for details.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
----
+Released under the [MIT License](./LICENSE) — free to use, modify, and redistribute, including commercially.
 
 ## Contact
 
-**Minemap / Famretera**  
-Website: https://nexoshare.nl
+**Minemap / Famretera** · [nexoshare.nl](https://nexoshare.nl) · [github.com/minemap-nl/nexoshare](https://github.com/minemap-nl/nexoshare)
 
-Project Repository: https://github.com/minemap-nl/nexoshare
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
----
-
-[contributors-shield]: https://img.shields.io/github/contributors/minemap-nl/nexoshare.svg?style=for-the-badge
-[contributors-url]: https://github.com/minemap-nl/nexoshare/graphs/contributors
-[forks-shield]: https://img.shields.io/github/forks/minemap-nl/nexoshare.svg?style=for-the-badge
-[forks-url]: https://github.com/minemap-nl/nexoshare/network/members
-[stars-shield]: https://img.shields.io/github/stars/minemap-nl/nexoshare.svg?style=for-the-badge
-[stars-url]: https://github.com/minemap-nl/nexoshare/stargazers
-[issues-shield]: https://img.shields.io/github/issues/minemap-nl/nexoshare.svg?style=for-the-badge
-[issues-url]: https://github.com/minemap-nl/nexoshare/issues
-[license-shield]: https://img.shields.io/github/license/minemap-nl/nexoshare.svg?style=for-the-badge
-[license-url]: https://github.com/minemap-nl/nexoshare/blob/main/LICENSE
-
-[react-url]: https://reactjs.org/
-[typescript-url]: https://www.typescriptlang.org/
-[bun-url]: https://bun.sh/
-[express-url]: https://expressjs.com/
-[postgresql-url]: https://www.postgresql.org/
-[docker-url]: https://www.docker.com/
+<p align="right"><a href="#readme-top">Back to top</a></p>

@@ -1,5 +1,5 @@
 {
-  "description": "Permissive SPDX tokens allowed for Nexo Share production dependencies (post Commons Clause → MIT).",
+  "description": "Permissive SPDX tokens allowed for Nexo Share production dependencies (MIT project license).",
   "allowTokens": [
     "MIT",
     "MIT-0",
