@@ -173,7 +173,7 @@ Issues and pull requests are welcome. Please open an issue for larger changes so
 
 ## License
 
-Released under the [MIT License](./LICENSE) — free to use, modify, and redistribute, including commercially.
+Released under the [MIT License](./LICENSE)
 
 ## Contact
 
