@@ -137,7 +137,7 @@ Report vulnerabilities via [nexoshare.nl/contact](https://nexoshare.nl/contact) 
 
 ## License
 
-[MIT](./LICENSE)
+Released under the [MIT License](./LICENSE)
 
 ## Contact
 
