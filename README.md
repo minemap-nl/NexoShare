@@ -21,13 +21,15 @@
   </p>
 
   <p>
-    <a href="https://nexoshare.nl"><strong>Website</strong></a>
+    <a href="https://nexoshare.nl"><strong>Website &amp; docs</strong></a>
     ·
     <a href="https://demo-nexoshare.famretera.nl"><strong>Live demo</strong></a>
     ·
     <a href="https://github.com/minemap-nl/nexoshare/releases"><strong>Releases</strong></a>
     ·
-    <a href="https://github.com/minemap-nl/nexoshare/issues/new/choose"><strong>Report an issue</strong></a>
+    <a href="https://github.com/minemap-nl/nexoshare/issues/new?template=bug_report.md"><strong>Report a bug</strong></a>
+    ·
+    <a href="https://github.com/minemap-nl/nexoshare/issues/new?template=feature_request.md"><strong>Request a feature</strong></a>
   </p>
 </div>
 
@@ -53,9 +55,11 @@ Built for teams that need **strong auth**, **virus scanning**, and **guest drop-
 | **Sharing** | Password-protected links, expiry, download limits, smart share text / native share sheet |
 | **Large files** | Resumable chunked uploads (TUS), folder uploads, background ZIP cache |
 | **Reverse shares** | Guests upload to you — no account required |
-| **Security** | Mandatory 2FA (TOTP), passkeys, ClamAV scanning, SSO (OIDC) |
+| **Security** | TOTP 2FA (admins can **require** it for everyone), passkeys, ClamAV scanning, SSO (OIDC) |
+| **Virus scan** | **Always on for reverse shares**; **optional for internal shares**. Fail-closed mode when enforced |
+| **SSO** | OIDC (Authentik, Keycloak, …). Admin groups: **empty = skipped**; **non-empty = authoritative** for admin status |
 | **Preview** | In-browser DOCX / XLSX / PPTX; spreadsheet recalc is **session-only** (never written back to the share) |
-| **Admin** | Users, branding, SMTP, audit-friendly settings |
+| **Admin** | Users, branding, SMTP, **audit logs**, share presets / policies |
 
 ## Quick start
 
@@ -76,7 +80,7 @@ Open **http://localhost:3000**
 > Change these credentials immediately after first login.
 
 <details>
-<summary><strong>Full <code>docker-compose.yml</code></strong></summary>
+<summary><strong>Recommended <code>docker-compose.yml</code> (app + Postgres + ClamAV)</strong></summary>
 
 ```yaml
 services:
@@ -151,7 +155,20 @@ services:
 
 </details>
 
-Images: [`ghcr.io/minemap-nl/nexoshare`](https://github.com/minemap-nl/nexoshare/pkgs/container/nexoshare) · changelog on [Releases](https://github.com/minemap-nl/nexoshare/releases).
+<details>
+<summary><strong>Without ClamAV</strong> (less RAM, faster start — not recommended for public reverse shares)</summary>
+
+ClamAV often needs ~2&nbsp;GB RAM and a long first-start while definitions download. You can omit it:
+
+1. Remove the entire `clamav:` service.
+2. Remove `clamav` from `nexoshare.depends_on`.
+3. Set `CLAMAV_HOST: ""` (empty) on the app service.
+
+Reverse uploads are designed to be scanned when ClamAV is available; without a scanner, treat public drop-off carefully and keep **Enforce virus scan** / internal-scan settings aligned with your risk model in **Settings → Security**.
+
+</details>
+
+Images: [`ghcr.io/minemap-nl/nexoshare`](https://github.com/minemap-nl/nexoshare/pkgs/container/nexoshare) · changelog on [Releases](https://github.com/minemap-nl/nexoshare/releases) (current line: **v1.08**).
 
 ## Screenshots
 
@@ -165,11 +182,11 @@ Images: [`ghcr.io/minemap-nl/nexoshare`](https://github.com/minemap-nl/nexoshare
 
 ## Stack
 
-React · TypeScript · Bun · Express · PostgreSQL · Docker · ClamAV · Silurus (Office preview)
+React · TypeScript · Bun · Express · PostgreSQL · Docker · ClamAV (optional) · Silurus (Office preview)
 
 ## Contributing
 
-Issues and pull requests are welcome. Please open an issue for larger changes so we can align on direction first.
+Bug reports and feature requests via the [templates](https://github.com/minemap-nl/nexoshare/issues/new/choose) are welcome. Open an issue before large PRs so we can align on direction.
 
 ## License
 
