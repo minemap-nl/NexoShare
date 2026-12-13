@@ -23,7 +23,7 @@
   <p>
     <a href="https://nexoshare.nl"><strong>Website</strong></a>
     ·
-    <a href="https://demo-nexoshare.famretera.nl"><strong>Live demo</strong></a>
+    <a href="https://demo.nexoshare.nl"><strong>Live demo</strong></a>
     ·
     <a href="https://github.com/minemap-nl/nexoshare/releases"><strong>Releases</strong></a>
     ·
