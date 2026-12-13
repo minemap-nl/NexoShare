@@ -333,7 +333,16 @@ describe('TUS mount', () => {
         expect(created.status).toBe(201);
         const patched = await patch(created.headers.get('location')!, token, 'hello');
         expect(patched.status).toBe(204);
-        expect(files.some((f) => f.scan_status === 'pending' && f.size === 5)).toBe(true);
+        // Post-process may flip pending→clean before we assert (race on fast CI).
+        await waitForPostProcessIdle();
+        expect(
+            files.some(
+                (f) =>
+                    f.share_id === 'quota' &&
+                    f.size === 5 &&
+                    (f.scan_status === 'pending' || f.scan_status === 'clean')
+            )
+        ).toBe(true);
     });
 
     test('rejects >255-char filenames that could truncate into a blocked extension', async () => {
