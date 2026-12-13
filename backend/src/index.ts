@@ -163,7 +163,7 @@ dotenv.config();
 
 /** When true (set DEMO_MODE=true in env), aggressive data TTL, no outbound mail, and restricted account routes. */
 const DEMO_MODE = process.env.DEMO_MODE === 'true';
-const DEMO_PUBLIC_URL = process.env.DEMO_APP_URL || 'https://demo-nexoshare.famretera.nl';
+const DEMO_PUBLIC_URL = process.env.DEMO_APP_URL || 'https://demo.nexoshare.nl';
 const DEMO_RETENTION_MINUTES = Math.max(1, Math.min(120, parseInt(String(process.env.DEMO_DATA_RETENTION_MINUTES || '2'), 10) || 2));
 
 /**
@@ -297,8 +297,11 @@ pool.on('error', (err) => {
     console.error('⚠️ Onverwachte database pool error:', err);
 });
 
-const CLAMAV_HOST = process.env.CLAMAV_HOST || 'clamav';
+// Unset → default host "clamav". Explicit empty string → ClamAV disabled (no connect attempt).
+const CLAMAV_HOST =
+    process.env.CLAMAV_HOST === undefined ? 'clamav' : String(process.env.CLAMAV_HOST).trim();
 const CLAMAV_PORT = parseInt(process.env.CLAMAV_PORT || '3310');
+const CLAMAV_CONFIGURED = CLAMAV_HOST.length > 0;
 
 // --- CENTRAL DOMAIN CONFIGURATION ---
 // "Keep it simple and logical" - 1 variabele (APP_URL) stuurt de defaults aan.
@@ -317,24 +320,33 @@ const ORIGIN = process.env.ORIGIN || 'http://localhost:3000';
 
 let clamscanInstance: any = null;
 
-new NodeClam().init({
-    removeInfected: true,
-    quarantineInfected: false,
-    debugMode: false,
-    clamdscan: {
-        host: CLAMAV_HOST,
-        port: CLAMAV_PORT,
-        timeout: CLAMAV_TIMEOUT_MS,
-        active: true
-    },
-    preference: 'clamdscan'
-}).then((instance: any) => {
-    clamscanInstance = instance;
-    console.log(`✅ ClamAV is active and connected (timeout ${CLAMAV_TIMEOUT_MS}ms).`);
-}).catch((err: any) => {
-    console.warn("⚠️ ClamAV is not found or can't connect:", err.message);
-    console.warn("   Virusscanning is turned off.");
-});
+if (!CLAMAV_CONFIGURED) {
+    console.warn('⚠️ ClamAV disabled (CLAMAV_HOST is empty).');
+    console.warn('   Reverse-share uploads stay fail-closed and will be refused without a scanner.');
+} else {
+    new NodeClam()
+        .init({
+            removeInfected: true,
+            quarantineInfected: false,
+            debugMode: false,
+            clamdscan: {
+                host: CLAMAV_HOST,
+                port: CLAMAV_PORT,
+                timeout: CLAMAV_TIMEOUT_MS,
+                active: true,
+            },
+            preference: 'clamdscan',
+        })
+        .then((instance: any) => {
+            clamscanInstance = instance;
+            console.log(`✅ ClamAV is active and connected (timeout ${CLAMAV_TIMEOUT_MS}ms).`);
+        })
+        .catch((err: any) => {
+            console.warn("⚠️ ClamAV is not found or can't connect:", err.message);
+            console.warn('   Virusscanning is turned off until ClamAV is reachable.');
+            console.warn('   Reverse-share uploads are refused while scanning is enforced and offline.');
+        });
+}
 
 const isPrivateIP = (host: string | any) => {
     if (!host || typeof host !== 'string') return true;

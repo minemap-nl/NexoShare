@@ -1,0 +1,76 @@
+# Nexo Share — recommended stack (app + PostgreSQL + ClamAV)
+# 1. cp .env.example .env   (edit secrets)
+# 2. docker compose up -d
+#
+# ClamAV needs substantial RAM and a long first start (virus definitions).
+# To run without it, see README → "Without ClamAV".
+
+services:
+  nexoshare:
+    image: ghcr.io/minemap-nl/nexoshare:latest
+    container_name: nexoshare
+    restart: unless-stopped
+    ports:
+      - '3000:3000'
+    env_file:
+      - .env
+    environment:
+      PORT: 3000
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: nexoshare
+      DB_USER: nexoshare
+      DB_PASSWORD: ${DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      UPLOAD_DIR: /app/backend/uploads
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
+      NODE_ENV: production
+      TZ: ${TZ:-UTC}
+      APP_LOCALE: ${APP_LOCALE:-en-GB}
+      # Use ${VAR-default} (not :-) so an empty CLAMAV_HOST in .env stays empty (scanner off).
+      CLAMAV_HOST: ${CLAMAV_HOST-clamav}
+      CLAMAV_PORT: ${CLAMAV_PORT-3310}
+    volumes:
+      - ./uploads:/app/backend/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clamav:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: nexoshare_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nexoshare
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: nexoshare
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U nexoshare -d nexoshare']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - ./data:/var/lib/postgresql/data
+
+  clamav:
+    image: clamav/clamav:latest
+    container_name: nexoshare_clamav
+    restart: unless-stopped
+    environment:
+      - CLAMD_CONF_StreamMaxLength=25M
+      - CLAMD_CONF_MaxScanSize=100M
+      - CLAMD_CONF_MaxFileSize=50M
+      - CLAMD_CONF_MaxFiles=10000
+      - CLAMD_CONF_MaxRecursion=16
+      - CLAMD_CONF_MaxScanTime=120000
+    healthcheck:
+      test: ['CMD', 'nc', '-z', 'localhost', '3310']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    volumes:
+      - ./clamav:/var/lib/clamav

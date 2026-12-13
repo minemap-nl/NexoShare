@@ -34,7 +34,8 @@ services:
       ALLOWED_ORIGINS: http://127.0.0.1:3000
       NODE_ENV: production
       TZ: UTC
-      # ClamAV optional for this harness — leave unset so scans soft-skip
+      # No ClamAV in this harness (CLAMAV_HOST empty). Reverse uploads stay fail-closed;
+      # e2e paths that need guest upload must not rely on an enforced reverse scan.
       CLAMAV_HOST: ''
     depends_on:
       postgres:
