@@ -9,10 +9,13 @@ export const DEFAULT_GUEST_BLOCKED_EXTENSIONS: readonly string[] = [
 export type UploadAudience = 'user' | 'guest';
 
 export function checkExtension(filename: string, blocklist: string[]): boolean {
-    const ext = pathExtname(filename);
-    if (blocklist.includes(ext)) return false;
+    const cleanBase = normalizedBaseName(filename);
+    if (!cleanBase) return false;
 
-    const parts = filename.split('.');
+    const ext = pathExtname(filename);
+    if (ext && blocklist.includes(ext)) return false;
+
+    const parts = cleanBase.split('.').map((p) => p.trim()).filter(Boolean);
     if (parts.length > 2) {
         const secondLast = '.' + parts[parts.length - 2].toLowerCase();
         if (blocklist.includes(secondLast)) return false;
@@ -20,8 +23,20 @@ export function checkExtension(filename: string, blocklist: string[]): boolean {
     return true;
 }
 
+function normalizedBaseName(filename: string): string {
+    const stripped = String(filename || '')
+        // Drop ASCII control chars (\0, \t, \r, \n, etc.) before splitting paths
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .replace(/\\/g, '/')
+        // Strip trailing slashes so "payload.exe/" resolves to "payload.exe" (matching path.basename)
+        .replace(/\/+$/, '');
+    const base = stripped.split('/').pop() || '';
+    // Strip trailing whitespace (ASCII + Unicode) and dots so "payload.exe ", "payload.exe..", "payload.exe\t." cannot bypass checks.
+    return base.trim().replace(/[\s.]+$/, '');
+}
+
 function pathExtname(filename: string): string {
-    const base = filename.replace(/\\/g, '/').split('/').pop() || filename;
+    const base = normalizedBaseName(filename);
     const idx = base.lastIndexOf('.');
     if (idx <= 0) return '';
     return base.slice(idx).toLowerCase();

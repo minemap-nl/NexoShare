@@ -8,7 +8,6 @@ import { useUI } from '../context/UIContext';
 import { GlobalStyles } from '../components/layout/GlobalStyles';
 import { Footer } from '../components/layout/Footer';
 
-
 export function LoginPage({ onLogin }: any) {
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
@@ -257,9 +256,9 @@ export function LoginPage({ onLogin }: any) {
                     <>
                         <input className="input-field mb-4 p-4" placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} />
                         <input className="input-field mb-4 p-4" type="password" placeholder="Password" value={password} onChange={e => setPassword(e.target.value)} />
-                        <button className="w-full bg-primary hover:bg-primary-700 text-white p-4 rounded-lg font-bold transition shadow-lg shadow-primary-950/25 text-lg btn-press mb-4">Login</button>
+                        <button className="w-full bg-gradient-brand p-4 rounded-lg font-bold transition shadow-lg shadow-primary-950/25 text-lg btn-press mb-4">Login</button>
 
-                        {config.allowPasskeys && (
+                        {!config.demoMode && config.allowPasskeys && (
                             <button type="button" onClick={handlePasskeyLogin} className="w-full bg-neutral-800 hover:bg-neutral-700 text-white p-4 rounded-lg font-bold transition shadow-lg text-lg btn-press mb-4 flex items-center justify-center gap-2">
                                 <Shield className="w-5 h-5" /> Passkey Login
                             </button>
@@ -301,7 +300,7 @@ export function LoginPage({ onLogin }: any) {
                             </>
                         )}
 
-                        <button className="w-full bg-primary hover:bg-primary-700 text-white p-4 rounded-lg font-bold transition shadow-lg shadow-primary-950/25 text-lg btn-press mb-4">Verify</button>
+                        <button className="w-full bg-gradient-brand p-4 rounded-lg font-bold transition shadow-lg shadow-primary-950/25 text-lg btn-press mb-4">Verify</button>
 
                         <div className="flex flex-col gap-3 text-center">
                             {!isBackupCode ? (

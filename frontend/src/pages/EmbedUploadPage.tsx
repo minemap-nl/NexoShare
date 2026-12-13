@@ -21,13 +21,15 @@ export function EmbedUploadPage() {
     const logo = config?.logoUrl && isAllowedBrandingUrl(config.logoUrl) ? config.logoUrl : null;
 
     return (
-        <div className="relative min-h-screen bg-app">
+        <div className="min-h-screen bg-app flex flex-col">
             {logo && (
-                <div className="absolute inset-x-0 top-2 flex justify-center pointer-events-none">
+                <div className="pt-3 pb-1 flex justify-center shrink-0">
                     <img src={logo} className="h-8 object-contain" alt="" />
                 </div>
             )}
-            <GuestUploadView id={id} embedded />
+            <div className="flex-1">
+                <GuestUploadView id={id} embedded />
+            </div>
         </div>
     );
 }

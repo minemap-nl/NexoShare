@@ -31,6 +31,11 @@ export type SilurusXlsxControls = PreviewEngineControls & {
         setScale(scale: number): void;
         getViewportOffset(): { x: number; y: number };
         setViewportOffset(offset: { x: number; y: number }): Promise<void>;
+        /** Scroll so `ref` is visible; Silurus keeps frozen rows/cols in place. */
+        scrollToCell(
+            ref: string,
+            options?: { align?: 'nearest' | 'start' | 'center' | 'end' }
+        ): Promise<void>;
         goToSheet(index: number): Promise<void>;
         selectionState: unknown;
         setSelection(input: unknown): void;
@@ -162,6 +167,7 @@ export async function mountSilurusXlsx(opts: MountSilurusXlsxOptions): Promise<S
             setScale: (s) => viewer.setScale(s),
             getViewportOffset: () => viewer.getViewportOffset(),
             setViewportOffset: (o) => viewer.setViewportOffset(o),
+            scrollToCell: (ref, options) => viewer.scrollToCell(ref, options),
             goToSheet: (i) => viewer.goToSheet(i),
             get selectionState() {
                 return viewer.selectionState;

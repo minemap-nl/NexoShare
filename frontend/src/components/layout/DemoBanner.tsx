@@ -1,8 +1,10 @@
+import { useLocation } from 'react-router-dom';
 import { useAppConfig } from '../../context/AppConfigContext';
 
 export function DemoBanner() {
+    const { pathname } = useLocation();
     const { config, loading } = useAppConfig();
-    if (loading || !config?.demoMode) return null;
+    if (loading || !config?.demoMode || pathname.startsWith('/embed/')) return null;
     const minutes = typeof config.demoDataRetentionMinutes === 'number' ? config.demoDataRetentionMinutes : 2;
     const maxMb = typeof config.demoMaxFileMb === 'number' ? config.demoMaxFileMb : 25;
     return (

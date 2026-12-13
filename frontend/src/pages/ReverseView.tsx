@@ -10,7 +10,7 @@ import {
     XCircle, FileQuestion, CloudUpload, Eye,
     Copy, Plus, AlertCircle, ArrowRight, ChevronDown, Edit,
     Mail, Type, HardDrive, Calendar, MessageSquare, Globe,
-    Sparkles, FileArchive, Contact, Lock as LockIcon, Dice5
+    Sparkles, FileArchive, Contact, Lock as LockIcon
 } from 'lucide-react';
 import axios from 'axios';
 import DOMPurify from 'dompurify';
@@ -53,31 +53,56 @@ import { ShareButton } from '../components/ui/ShareButton';
 import { Checkbox } from '../components/ui/Checkbox';
 import { Tooltip } from '../components/ui/Tooltip';
 import { ExtensionSelector } from '../components/ui/ExtensionSelector';
-import { SlugHint } from '../components/upload/SlugHint';
+import {
+    ShareSettingsModal,
+    type ShareSettingsAdvanced,
+    type ShareSettingsOptions,
+} from '../components/upload/ShareSettingsModal';
+import { presetSelectionKey } from '../components/upload/PresetBar';
 import { useSlugAvailability } from '../hooks/useSlugAvailability';
-import { normalizeSlugInput, normalizeSlugWhileTyping } from '../lib/slug';
+import {
+    getAdminPresetsFromConfig,
+    getShareDefaultsFromConfig,
+    resolveEffectiveSharePolicy,
+    type SharePresetConfig,
+} from '../lib/sharePresets';
 
 
 export function ReverseView({ active }: { active: boolean }) {
     const [shares, setShares] = useState<any[]>([]);
     const [createMode, setCreateMode] = useState(false);
+    const [creating, setCreating] = useState(false);
     const [viewFiles, setViewFiles] = useState<any>(null);
     const [uploadedFiles, setUploadedFiles] = useState<any[]>([]);
-    // Update state met expirationVal en expirationUnit (Default: 1 Week)
-    const [newShare, setNewShare] = useState({
+    const [contacts, setContacts] = useState<any[]>([]);
+    const [userPresets, setUserPresets] = useState<SharePresetConfig[]>([]);
+    const [presetId, setPresetId] = useState<string | null>(null);
+    const [openPrivacy, setOpenPrivacy] = useState(false);
+    const [options, setOptions] = useState<ShareSettingsOptions>({
         name: '',
-        maxSizeVal: 1 as number | '', // Standaard 1
-        maxSizeUnit: 'GB', // Standaard GB
-        expirationVal: 1 as number | '',
-        expirationUnit: 'Weeks',
         password: '',
-        notify: true,
-        sendEmailTo: '',
+        recipients: '',
+        message: '',
         thankYouMessage: '',
-        customSlug: ''
+        customSlug: '',
+        expirationVal: 1,
+        expirationUnit: 'Weeks',
+        maxDownloads: undefined,
+        reverseMaxSizeVal: 1,
+        reverseMaxSizeUnit: 'GB',
+    });
+    const [advanced, setAdvanced] = useState<ShareSettingsAdvanced>({
+        allow_recipient_uploads: true,
+        view_mode: 'list',
+        strip_exif: false,
+        webhook_url: '',
+        notify_first_view: false,
+        notify_first_download: false,
+        notify_recipient_upload: true,
+        notify_expiry: true,
     });
     const [idLength, setIdLength] = useState(12);
-    const slugAvailability = useSlugAvailability(newShare.customSlug, createMode);
+    const slugAvailability = useSlugAvailability(options.customSlug, createMode);
     const [copiedId, setCopiedId] = useState<string | null>(null);
     const [createResult, setCreateResult] = useState<{
         url: string;
@@ -87,23 +112,105 @@ export function ReverseView({ active }: { active: boolean }) {
     const { notify, confirm, preview, isConfirming, isPreviewing } = useUI();
     const { config: revCfg } = useAppConfig();
 
+    const globalDefaults = React.useMemo(() => getShareDefaultsFromConfig(revCfg), [revCfg]);
+    const presetsEnabled = revCfg?.featurePresets !== false;
+    const allowUserPresets = presetsEnabled && revCfg?.allowUserPresets === true;
+
+    const reversePresets = React.useMemo(() => {
+        if (!presetsEnabled) return [] as SharePresetConfig[];
+        const adminList = getAdminPresetsFromConfig(revCfg).filter(
+            (p) => p.enabled !== false && p.kind === 'reverse'
+        );
+        const personalList = allowUserPresets
+            ? userPresets.filter((p) => p.enabled !== false && p.kind === 'reverse')
+            : [];
+        return [...adminList, ...personalList];
+    }, [presetsEnabled, revCfg, allowUserPresets, userPresets]);
+
+    const activePreset = React.useMemo(
+        () => reversePresets.find((p) => presetSelectionKey(p) === presetId) ?? null,
+        [reversePresets, presetId]
+    );
+    const effectivePolicy = React.useMemo(
+        () => resolveEffectiveSharePolicy(globalDefaults, activePreset),
+        [globalDefaults, activePreset]
+    );
+
     // Esc keys
     useEscapeKey(() => setCreateMode(false), createMode && !isConfirming && !isPreviewing);
     useEscapeKey(() => setViewFiles(null), !!viewFiles && !isConfirming && !isPreviewing);
 
+    const generateId = useCallback(async (len: number) => {
+        try {
+            const res = await fetch(`${API_URL}/utils/generate-id?length=${len}`, { credentials: 'include' });
+            const data = await res.json();
+            if (data.id) setOptions((prev) => ({ ...prev, customSlug: data.id }));
+        } catch (e) { console.error(e); }
+    }, []);
+
+    const applyPolicyToModal = useCallback(
+        (preset: SharePresetConfig | null, resetText = false) => {
+            const policy = resolveEffectiveSharePolicy(globalDefaults, preset);
+            const v = policy.values;
+            setOptions((prev) => ({
+                ...prev,
+                ...(resetText ? { name: '', password: '', recipients: '' } : {}),
+                expirationVal: v.expirationVal ?? 1,
+                expirationUnit: v.expirationUnit || 'Weeks',
+                reverseMaxSizeVal: v.reverseMaxSizeVal ?? 1,
+                reverseMaxSizeUnit: (v.reverseMaxSizeUnit || 'GB') as 'MB' | 'GB' | 'TB',
+                message: v.message ?? '',
+                thankYouMessage: v.thankYouMessage ?? '',
+            }));
+            setAdvanced((prev) => ({
+                ...prev,
+                allow_recipient_uploads: true,
+                notify_recipient_upload: v.notify_recipient_upload ?? true,
+                notify_expiry: v.notify_expiry ?? true,
+            }));
+        },
+        [globalDefaults]
+    );
+
+    const reverseDefaultsApplied = useRef(false);
     useEffect(() => {
         const cfg = revCfg;
         if (!cfg || typeof cfg !== 'object' || Object.keys(cfg).length === 0) return;
-        if (cfg.shareIdLength) {
-            const sl = parseInt(String(cfg.shareIdLength), 10);
-            if (!Number.isNaN(sl)) {
-                setIdLength(sl);
-                generateId(sl);
-                return;
-            }
+        if (reverseDefaultsApplied.current) return;
+        reverseDefaultsApplied.current = true;
+        const sl = cfg.shareIdLength ? parseInt(String(cfg.shareIdLength), 10) : 12;
+        const validLen = !Number.isNaN(sl) && sl >= 8 ? sl : 12;
+        setIdLength(validLen);
+        generateId(validLen);
+        applyPolicyToModal(null, false);
+    }, [revCfg, generateId, applyPolicyToModal]);
+
+    useEffect(() => {
+        if (!active) return;
+        fetch(`${API_URL}/contacts`, { credentials: 'include' })
+            .then((r) => (r.ok ? r.json() : []))
+            .then((data) => { if (Array.isArray(data)) setContacts(data); })
+            .catch(() => {});
+    }, [active]);
+
+    useEffect(() => {
+        if (!allowUserPresets) {
+            setUserPresets([]);
+            return;
         }
-        generateId(12);
-    }, [revCfg]);
+        let cancelled = false;
+        fetch(`${API_URL}/users/me/presets`, { credentials: 'include' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+                if (!cancelled && data && Array.isArray(data.presets)) {
+                    setUserPresets(data.presets.map((p: SharePresetConfig) => ({ ...p, scope: 'user' as const })));
+                }
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [allowUserPresets, active]);
 
     const loadReverse = useCallback(async () => {
         try {
@@ -120,54 +227,68 @@ export function ReverseView({ active }: { active: boolean }) {
         loadReverse();
     }, [active, loadReverse]);
 
-    const generateId = async (len: number) => {
-        try {
-            const res = await fetch(`${API_URL}/utils/generate-id?length=${len}`, { credentials: 'include' });
-            const data = await res.json();
-            if (data.id) setNewShare(prev => ({ ...prev, customSlug: data.id }));
-        } catch (e) { console.error(e); }
-    };
-
-    const generateReadableId = async () => {
-        try {
-            const res = await fetch(`${API_URL}/utils/generate-id?style=readable`, { credentials: 'include' });
-            const data = await res.json();
-            if (data.id) setNewShare(prev => ({ ...prev, customSlug: data.id }));
-        } catch (e) { console.error(e); }
+    const openCreateModal = () => {
+        setPresetId(null);
+        setOpenPrivacy(false);
+        applyPolicyToModal(null, true);
+        generateId(idLength);
+        setCreateMode(true);
     };
 
     const create = async () => {
-        // Bereken bytes op basis van gekozen unit
-        const multiplier = newShare.maxSizeUnit === 'GB' ? 1024 * 1024 * 1024 : 1024 * 1024;
-        const sizeInBytes = (newShare.maxSizeVal || 0) * multiplier;
+        if (effectivePolicy.values.requirePassword && !options.password.trim()) {
+            notify('A password is required for this link', 'error');
+            return;
+        }
+        setCreating(true);
+        try {
+            const unitMul: Record<string, number> = {
+                MB: 1024 ** 2,
+                GB: 1024 ** 3,
+                TB: 1024 ** 4,
+            };
+            const sizeInBytes = (Number(options.reverseMaxSizeVal) || 1) * (unitMul[options.reverseMaxSizeUnit] || unitMul.GB);
 
-        const res = await fetch(`${API_URL}/reverse`, {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                ...newShare,
-                maxSize: sizeInBytes // Verstuur als bytes
-            })
-        });
+            const res = await fetch(`${API_URL}/reverse`, {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    name: options.name || activePreset?.label || 'File Request',
+                    password: options.password || undefined,
+                    expirationVal: Number(options.expirationVal) || 0,
+                    expirationUnit: options.expirationUnit,
+                    customSlug: options.customSlug || undefined,
+                    maxSize: sizeInBytes,
+                    notify: !!advanced.notify_recipient_upload,
+                    notifyExpiry: !!advanced.notify_expiry,
+                    message: options.message || undefined,
+                    thankYouMessage: options.thankYouMessage || undefined,
+                    sendEmailTo: options.recipients || undefined,
+                    presetId: activePreset?.scope === 'admin' ? activePreset.id : undefined,
+                }),
+            });
 
-        if (res.ok) {
-            const data = await res.json();
-            setCreateMode(false);
-            setCreateResult({
-                url: data.url,
-                name: data.name,
-                expiresAt: data.expiresAt ?? null,
-            });
-            setNewShare({
-                name: '', maxSizeVal: 1, maxSizeUnit: 'GB', expirationVal: 1,
-                expirationUnit: 'Weeks', password: '', notify: true,
-                sendEmailTo: '', thankYouMessage: '', customSlug: ''
-            });
-            loadReverse();
-        } else {
-            const data = await res.json();
-            notify(data.error || "Creation failed", "error");
+            if (res.ok) {
+                const data = await res.json();
+                setCreateMode(false);
+                setCreateResult({
+                    url: data.url,
+                    name: data.name,
+                    expiresAt: data.expiresAt ?? null,
+                });
+                setPresetId(null);
+                applyPolicyToModal(null, true);
+                generateId(idLength);
+                loadReverse();
+            } else {
+                const data = await res.json().catch(() => ({}));
+                notify(data.error || 'Creation failed', 'error');
+            }
+        } catch {
+            notify('Creation failed', 'error');
+        } finally {
+            setCreating(false);
         }
     };
     const deleteReverse = async (id: string) => { confirm("Delete?", async () => { await fetch(`${API_URL}/reverse/${id}`, { method: 'DELETE', credentials: 'include' }); loadReverse(); notify("Deleted", "success"); }); };
@@ -279,205 +400,55 @@ export function ReverseView({ active }: { active: boolean }) {
 
     return (
         <div className="space-y-6 anim-slide">
-            <div className="flex justify-between items-center"><h2 className="heading-section">Reverse Shares</h2><button onClick={() => setCreateMode(true)} className="bg-gradient-brand hover:brightness-90 text-white px-4 py-2 rounded-lg font-bold flex items-center gap-2 transition btn-press"><Plus className="w-4 h-4" /> New link</button></div>
-            <AnimatePresence>
-                {createMode && (
-                    <motion.div
-                        key="create-panel"
-                        initial={{ opacity: 0, height: 0, marginBottom: 0 }}
-                        animate={{ opacity: 1, height: 'auto', marginBottom: 24 }}
-                        exit={{ opacity: 0, height: 0, marginBottom: 0 }}
-                        className="overflow-hidden"
-                    >
-                        <div className="bg-neutral-900 p-4 md:p-6 rounded-xl border border-neutral-800 space-y-4">
-                            <h3 className="font-bold text-white">Create new link</h3>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="flex justify-between items-center">
+                <h2 className="heading-section">Reverse Shares</h2>
+                <button
+                    onClick={openCreateModal}
+                    className="bg-gradient-brand hover:brightness-90 text-white px-4 py-2 rounded-lg font-bold flex items-center gap-2 transition btn-press"
+                >
+                    <Plus className="w-4 h-4" /> New link
+                </button>
+            </div>
 
-                                {/* Naam Veld */}
-                                <div className="relative group">
-                                    <Type className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-neutral-500 group-focus-within:text-primary-300 transition" />
-                                    <input
-                                        className="input-field input-field--icon"
-                                        placeholder="Name of the share (e.g. Project X)"
-                                        value={newShare.name}
-                                        onChange={e => setNewShare({ ...newShare, name: e.target.value })}
-                                    />
-                                </div>
-
-                                {/* Password Veld */}
-                                <div className="relative group">
-                                    <LockIcon className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-neutral-500 group-focus-within:text-primary-300 transition" />
-                                    <input
-                                        type="password"
-                                        className="input-field input-field--icon"
-                                        placeholder="Password (Optional)"
-                                        value={newShare.password}
-                                        onChange={e => setNewShare({ ...newShare, password: e.target.value })}
-                                    />
-                                </div>
-
-                                {/* Max Grootte met Eenheid Selectie */}
-                                <div>
-                                    <div className="flex gap-2 relative group">
-                                        <div className="relative flex-1">
-                                            <HardDrive className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-neutral-500 group-focus-within:text-primary-300 transition" />
-                                            <input
-                                                type="number"
-                                                min="1"
-                                                className="input-field input-field--icon"
-                                                placeholder="Max Upload"
-                                                value={newShare.maxSizeVal === '' ? '' : newShare.maxSizeVal}
-                                                onChange={e => {
-                                                    const val = e.target.value;
-                                                    setNewShare({ ...newShare, maxSizeVal: val === '' ? '' : parseInt(val) })
-                                                }}
-                                                onBlur={() => {
-                                                    if (newShare.maxSizeVal === '') setNewShare({ ...newShare, maxSizeVal: 1 });
-                                                }}
-                                            />
-                                        </div>
-                                        {/* Aangepaste breedte: w-20 ipv w-28 */}
-                                        <div className="relative w-20">
-                                            <select
-                                                className="select-field px-2 pl-3 font-medium"
-                                                value={newShare.maxSizeUnit}
-                                                onChange={e => setNewShare({ ...newShare, maxSizeUnit: e.target.value })}
-                                            >
-                                                <option value="MB">MB</option>
-                                                <option value="GB">GB</option>
-                                            </select>
-                                            <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-3 h-3 text-neutral-500 pointer-events-none" />
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {/* Expiratie Controls met Datum Preview */}
-                                <div>
-                                    <div className="flex gap-2 relative group">
-                                        <div className="relative flex-1">
-                                            <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-neutral-500 group-focus-within:text-primary-300 transition" />
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                className="input-field input-field--icon"
-                                                placeholder="0 = Never"
-                                                value={newShare.expirationVal === '' ? '' : newShare.expirationVal}
-                                                onChange={e => {
-                                                    const val = e.target.value;
-                                                    setNewShare({ ...newShare, expirationVal: val === '' ? '' : parseInt(val) })
-                                                }}
-                                                onBlur={() => {
-                                                    if (newShare.expirationVal === '') setNewShare({ ...newShare, expirationVal: 0 });
-                                                }}
-                                            />
-                                        </div>
-                                        <div className="relative w-32">
-                                            <select
-                                                className="select-field"
-                                                value={newShare.expirationUnit}
-                                                onChange={e => setNewShare({ ...newShare, expirationUnit: e.target.value })}
-                                            >
-                                                {UNITS.map(u => (
-                                                    <option key={u} value={u}>{getUnitLabel(newShare.expirationVal || 0, u)}</option>
-                                                ))}
-                                            </select>
-                                            <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-neutral-500 pointer-events-none" />
-                                        </div>
-                                    </div>
-                                    {/* Datum Preview Tekst */}
-                                    <p className="text-xs text-neutral-500 mt-1.5 ml-1 flex items-center gap-1.5">
-                                        <Info className="w-3 h-3" />
-                                        {!newShare.expirationVal || newShare.expirationVal === 0
-                                            ? "Never expires (Optional)"
-                                            : <span>Expires on: <span className="text-primary-300">{getFutureDate(Number(newShare.expirationVal), newShare.expirationUnit)}</span></span>
-                                        }
-                                    </p>
-                                </div>
-
-                                {/* Email Veld & ID Generator Split */}
-                                <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-4">
-                                    {/* Linkerkant: Email */}
-                                    <div className="relative group">
-                                        <label className="label-form-compact ml-1 flex items-center gap-2">
-                                            Recipient (Email)
-                                            <Tooltip content="Use commas to separate multiple email addresses.">
-                                                <HelpCircle className="w-3.5 h-3.5 text-neutral-500 cursor-help" />
-                                            </Tooltip>
-                                        </label>
-                                        <div className="relative">
-                                            <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-neutral-500 group-focus-within:text-primary-300 transition" />
-                                            <input
-                                                className="input-field input-field--icon"
-                                                placeholder="dan@example.com (Optional)"
-                                                value={newShare.sendEmailTo}
-                                                onChange={e => setNewShare({ ...newShare, sendEmailTo: e.target.value })}
-                                            />
-                                        </div>
-                                    </div>
-
-                                    {/* Rechterkant: Custom ID */}
-                                    <div>
-                                        <label className="text-xs font-bold text-neutral-500 uppercase mb-1 flex justify-between ml-1">
-                                            <span>Link ID</span>
-                                            <span className="text-primary-300">{newShare.customSlug.length} characters</span>
-                                        </label>
-                                        <div className="flex gap-2 mb-2">
-                                            <input
-                                                className={`input-field py-2 font-mono text-center tracking-wider ${slugAvailability.state === 'unavailable' ? 'border-red-500/60' : slugAvailability.state === 'available' ? 'border-emerald-500/50' : ''}`}
-                                                value={newShare.customSlug}
-                                                maxLength={64}
-                                                spellCheck={false}
-                                                autoCapitalize="off"
-                                                onChange={e => setNewShare({ ...newShare, customSlug: normalizeSlugWhileTyping(e.target.value) })}
-                                                onBlur={e => setNewShare(prev => ({ ...prev, customSlug: normalizeSlugInput(e.target.value) }))}
-                                            />
-                                            <button type="button" onClick={() => generateReadableId()} className="bg-neutral-800 hover:bg-neutral-700 p-2 rounded-lg text-white transition flex-shrink-0" title="Generate readable link" aria-label="Generate readable link">
-                                                <Dice5 className="w-5 h-5" />
-                                            </button>
-                                        </div>
-                                        <SlugHint availability={slugAvailability} />
-                                        <input
-                                            type="range"
-                                            min="8"
-                                            max="32"
-                                            value={idLength}
-                                            onChange={(e) => {
-                                                const len = parseInt(e.target.value);
-                                                setIdLength(len);
-                                                generateId(len);
-                                            }}
-                                            className="w-full accent-primary h-2 bg-neutral-800 rounded-lg appearance-none cursor-pointer"
-                                            aria-label="Random ID length"
-                                        />
-                                        <p className="mt-1 text-xs text-neutral-500">Slider: random ID of {idLength} characters. Dice: readable link.</p>
-                                    </div>
-                                </div>
-
-                                {/* Bedankt Bericht */}
-                                <div className="md:col-span-2 relative group">
-                                    <MessageSquare className="absolute left-3 top-3 w-5 h-5 text-neutral-500 group-focus-within:text-primary-300 transition" />
-                                    <input
-                                        className="input-field input-field--icon"
-                                        placeholder="Custom Thank You Message (e.g. Thanks for the files!)"
-                                        value={newShare.thankYouMessage}
-                                        onChange={e => setNewShare({ ...newShare, thankYouMessage: e.target.value })}
-                                    />
-                                    <p className="text-xs text-neutral-500 mt-1.5 ml-1">This message is what the uploader sees after successful submission.</p>
-                                </div>
-
-                                <div className="md:col-span-2 mt-2">
-                                    <Checkbox
-                                        checked={newShare.notify}
-                                        onChange={(e) => setNewShare({ ...newShare, notify: e.target.checked })}
-                                        label="Send me an email notification for every upload"
-                                    />
-                                </div>
-                            </div>
-                            <div className="flex justify-end gap-2"><button onClick={() => setCreateMode(false)} className="text-neutral-400 px-4 hover:text-white transition">Cancel</button><button onClick={create} className="bg-green-600 hover:bg-green-700 text-white px-6 py-2 rounded font-bold transition btn-press shadow-lg shadow-green-900/20">Create</button></div>
-                        </div>
-                    </motion.div>
-                )}
-            </AnimatePresence>
+            <ShareSettingsModal
+                open={createMode}
+                context="reverse"
+                isReverse
+                options={options}
+                onOptionsChange={setOptions}
+                advanced={advanced}
+                onAdvancedChange={setAdvanced}
+                lockedFields={effectivePolicy.locked}
+                requirePassword={!!effectivePolicy.values.requirePassword}
+                allowNeverExpire={revCfg?.allowNeverExpire !== false && !revCfg?.demoMode}
+                featureWebhooks={false}
+                featureReverseEmbed
+                locale={(revCfg?.appLocale as string) || 'en-GB'}
+                idLength={idLength}
+                onIdLengthChange={setIdLength}
+                onGenerateId={generateId}
+                slugAvailability={slugAvailability}
+                contacts={contacts}
+                openCollab={false}
+                onToggleCollab={() => {}}
+                openPrivacy={openPrivacy}
+                onTogglePrivacy={() => setOpenPrivacy((v) => !v)}
+                presets={reversePresets}
+                activePresetId={presetId}
+                onSelectPreset={(key) => {
+                    const p = reversePresets.find((item) => presetSelectionKey(item) === key || item.id === key) ?? null;
+                    setPresetId(p ? presetSelectionKey(p) : null);
+                    applyPolicyToModal(p, false);
+                }}
+                onClearPreset={() => {
+                    setPresetId(null);
+                    applyPolicyToModal(null, false);
+                }}
+                submitting={creating}
+                submitLabel={creating ? 'Creating...' : 'Create link'}
+                onClose={() => setCreateMode(false)}
+                onSubmit={() => { void create(); }}
+            />
 
             {shares.length === 0 && !createMode && (
                 <div className="bg-neutral-900/50 rounded-2xl border-2 border-dashed border-neutral-800 p-10 flex flex-col items-center justify-center text-neutral-500">

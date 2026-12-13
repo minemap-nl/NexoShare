@@ -6,6 +6,11 @@ node_modules
 # Negeer builds (deze bouwen we in de container)
 dist
 */dist
+**/dist
+dist-ssr
+**/dist-ssr
+dist-spike-measure
+**/dist-spike-measure
 build
 */build
 
@@ -25,16 +30,32 @@ logs
 .gitignore
 .vscode
 .idea
+.github
+.husky
 
 # Negeer environment files (deze gaan via Docker Env vars)
 .env
 .env.*
+**/.env
+**/.env.*
 
-# Negeer Docker files zelf (niet nodig IN de container)
+# Negeer Docker, docs en lokale test/spike assets
 Dockerfile
 docker-compose.yml
+docker-compose*.yml
 .dockerignore
 .cursor/
+package-lock.json
+docs
+fixtures
+screenshots
+frontend/public/spike-fixtures
+frontend/e2e
+frontend/playwright.config.ts
+frontend/scripts
+**/test-results
+**/playwright-report
+backend/src/tests
 
 # Snyk local policy/cache
 .snyk

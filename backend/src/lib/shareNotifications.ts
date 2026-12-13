@@ -42,6 +42,8 @@ export type NotifyDeps = {
     logAudit?: LogAuditFn;
     getBaseUrl: (req?: unknown) => string;
     req?: unknown;
+    /** When true (DEMO_MODE), outbound webhook HTTP requests are suppressed. */
+    demoMode?: boolean;
 };
 
 function eventEnabled(share: ShareNotifyRow, event: NotifyEvent): boolean {
@@ -123,6 +125,10 @@ export async function dispatchShareNotification(
 
     const webhookUrl = typeof share.webhook_url === 'string' ? share.webhook_url.trim() : '';
     if (!webhookUrl) return;
+    if (deps.demoMode) {
+        console.log(`[DEMO] Webhook not sent — Event: ${event}, Share: ${share.id}`);
+        return;
+    }
 
     const payload = {
         event,

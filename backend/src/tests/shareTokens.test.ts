@@ -14,13 +14,31 @@ describe('issueShareToken / verifyShareToken', () => {
         expect(payload!.shareId).toBe('abc123');
         expect(payload!.scope).toBe('upload');
         expect(payload!.fileIds).toEqual(['1', '2']);
+        expect(payload!.jti).toBeTruthy();
         expect(payload!.exp).toBeGreaterThan(Math.floor(Date.now() / 1000));
+    });
+
+    test('auto-issues unique jti for upload tokens', () => {
+        const a = verifyShareToken(issueShareToken({ shareId: 's', scope: 'upload', ttlSec: 60 }, SECRET), SECRET);
+        const b = verifyShareToken(issueShareToken({ shareId: 's', scope: 'upload', ttlSec: 60 }, SECRET), SECRET);
+        expect(a!.jti).toBeTruthy();
+        expect(b!.jti).toBeTruthy();
+        expect(a!.jti).not.toBe(b!.jti);
+    });
+
+    test('honours explicit jti for upload tokens', () => {
+        const payload = verifyShareToken(
+            issueShareToken({ shareId: 's', scope: 'upload', jti: 'fixed-jti-1', ttlSec: 60 }, SECRET),
+            SECRET
+        );
+        expect(payload!.jti).toBe('fixed-jti-1');
     });
 
     test('omits fileIds when none given', () => {
         const payload = verifyShareToken(issueShareToken({ shareId: 's', scope: 'read', ttlSec: 60 }, SECRET), SECRET);
         expect(payload!.fileIds).toBeUndefined();
         expect(payload!.scope).toBe('read');
+        expect(payload!.jti).toBeUndefined();
     });
 
     test('rejects expired token', () => {

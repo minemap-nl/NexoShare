@@ -24,10 +24,12 @@ describe('wouldCreateCycle', () => {
 });
 
 describe('resolveVirtualFilePath', () => {
-    test('joins folder chain and basename', () => {
+    test('joins folder chain and basename, and preserves virtual paths when folder_id is null', () => {
         expect(resolveVirtualFilePath(folders, 'b', 'img.jpg')).toBe('Photos/2026/img.jpg');
+        expect(resolveVirtualFilePath(folders, 'b', 'Old/Path/img.jpg')).toBe('Photos/2026/img.jpg');
         expect(resolveVirtualFilePath(folders, null, 'readme.txt')).toBe('readme.txt');
-        expect(resolveVirtualFilePath(folders, null, 'Old/Path/file.txt')).toBe('file.txt');
+        expect(resolveVirtualFilePath(folders, null, 'Vacation/Day 1/photo.jpg')).toBe('Vacation/Day 1/photo.jpg');
+        expect(resolveVirtualFilePath(folders, null, '../escape/file.txt')).toBe('escape/file.txt');
     });
 });
 
@@ -36,6 +38,12 @@ describe('sanitizeZipEntryPath', () => {
         expect(sanitizeZipEntryPath('../etc/passwd')).toBe('etc/passwd');
         expect(sanitizeZipEntryPath('a/../../b')).toBe('a/b');
         expect(sanitizeZipEntryPath('Photos/2026/img.jpg')).toBe('Photos/2026/img.jpg');
+    });
+
+    test('strips Windows drive-letter / absolute-looking segments', () => {
+        expect(sanitizeZipEntryPath('C:/Windows/Temp/doc.pdf')).toBe('Windows/Temp/doc.pdf');
+        expect(sanitizeZipEntryPath('C:\\Windows\\Temp\\doc.pdf')).toBe('Windows/Temp/doc.pdf');
+        expect(sanitizeZipEntryPath('C:Windows/file.txt')).toBe('file.txt');
     });
 });
 

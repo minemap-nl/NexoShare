@@ -12,7 +12,6 @@ import {
     Mail, Type, HardDrive, Calendar, MessageSquare, Globe,
     Sparkles, FileArchive, Contact, Lock as LockIcon
 } from 'lucide-react';
-import axios from 'axios';
 import DOMPurify from 'dompurify';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import {
@@ -33,15 +32,14 @@ import {
     UNITS,
     getUnitLabel,
     getFutureDate,
-    computeChunkHash,
-    getBackoffDelay,
     getUploadErrorMessage,
-    generateUUID,
     isValidHttpUrl,
     sortFiles,
     synthesizeDirectoryItems,
     traverseFileTree,
     processHandle,
+    uploadFileViaTus,
+    resolveTusChunkSize,
 } from '../lib';
 import type { UploadItem, FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle } from '../types/upload';
 import { useAppConfig } from '../context/AppConfigContext';
@@ -79,7 +77,7 @@ export function MySharesView({ active }: { active: boolean }) {
     const requestFilePick = () => requestAction(() => fileInputRef.current?.click(), 'pick');
 
     // Esc keys
-    useEscapeKey(() => setEditing(null), !!editing && !isConfirming && !isPreviewing);
+    useEscapeKey(() => { if (!isSaving && !isStaging) setEditing(null); }, !!editing && !isConfirming && !isPreviewing);
     useEscapeKey(() => setResending(null), !!resending && !isConfirming && !isPreviewing);
 
     const load = useCallback(async () => {
@@ -183,121 +181,79 @@ export function MySharesView({ active }: { active: boolean }) {
         });
     };
 
-    const [stagedFiles, setStagedFiles] = useState<any[]>([]); // { tempId, originalName, size, mimeType }
     const [isStaging, setIsStaging] = useState(false);
 
-    // Als we een edit openen, reset staged
-    useEffect(() => {
-        if (editing) {
-            setStagedFiles([]);
+    const refreshEditingFiles = useCallback(async (shareId: string) => {
+        try {
+            const res = await fetch(`${API_URL}/shares`, { credentials: 'include' });
+            if (!res.ok) return;
+            const data = await res.json();
+            if (!Array.isArray(data)) return;
+            setShares(data);
+            const updated = data.find((s: any) => s.id === shareId);
+            if (updated) {
+                setEditing((prev: any) =>
+                    prev && prev.id === shareId
+                        ? { ...prev, files: updated.files, total_size: updated.total_size }
+                        : prev
+                );
+            }
+        } catch (e) {
+            console.error('Error refreshing share files:', e);
         }
-    }, [editing?.id]);
+    }, []);
 
     const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        if (!e.target.files || e.target.files.length === 0) return;
+        if (!e.target.files || e.target.files.length === 0 || !editing?.id) return;
         setIsStaging(true);
         setEditProgress(0);
 
         const files = Array.from(e.target.files);
-        // We gebruiken de bestaande chunked upload logica, maar naar de 'stage' endpoint
 
         try {
             const cfg = msCfg;
             const k = 1024;
-            const map: any = { 'KB': k, 'MB': k * k };
-            const CHUNK_SIZE = ((cfg?.chunkSizeVal as number) || 20) * (map[(cfg?.chunkSizeUnit as string) || 'MB'] || k * k);
+            const map: Record<string, number> = { KB: k, MB: k * k };
+            const configChunkBytes = ((cfg?.chunkSizeVal as number) || 20) * (map[(cfg?.chunkSizeUnit as string) || 'MB'] || k * k);
+            const CHUNK_SIZE = resolveTusChunkSize(configChunkBytes);
 
-            const uploadedFilesMeta = [];
-            let totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+            const totalBytes = Math.max(files.reduce((acc, f) => acc + f.size, 0), 1);
             let uploadedBytes = 0;
+            const fileByteOffset = new Map<string, number>();
 
-            // Abort controller
             const abortController = new AbortController();
             (window as any).__uploadAbortController = abortController;
 
-            const uploadChunk = async (file: File, fileId: string, chunkIndex: number, totalChunks: number): Promise<boolean> => {
-                const start = chunkIndex * CHUNK_SIZE;
-                const end = Math.min(start + CHUNK_SIZE, file.size);
-                const chunk = file.slice(start, end);
-                
-                const chunkHash = await computeChunkHash(chunk);
-
-                let attempts = 0;
-                const maxAttempts = 10;
-                while (attempts < maxAttempts) {
-                    const chunkFd = new FormData();
-                    chunkFd.append('chunk', chunk);
-                    chunkFd.append('chunkIndex', chunkIndex.toString());
-                    chunkFd.append('totalChunks', totalChunks.toString());
-                    chunkFd.append('fileName', file.name);
-                    chunkFd.append('fileId', fileId);
-                    chunkFd.append('chunkHash', chunkHash);
-
-                    try {
-                        await axios.post(`${API_URL}/shares/${editing.id}/chunk`, chunkFd, {
-                            headers: { 'X-Chunk-Size': CHUNK_SIZE.toString() },
-                            signal: abortController.signal
-                        });
-                        return true;
-                    } catch (err: any) {
-                        attempts++;
-                        if (err.name === 'AbortError' || err.message?.includes('cancel')) return false;
-                        if (err.response?.status === 400 || err.response?.status === 413) throw err;
-                        if (attempts >= maxAttempts) throw new Error('Upload failed');
-                        await new Promise(res => setTimeout(res, getBackoffDelay(attempts)));
-                    }
-                }
-                return false;
-            };
-
-            const MAX_PARALLEL = 3;
-            
             for (const file of files) {
-                const fileId = generateUUID();
-                const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
-
-                if (totalChunks > 0) {
-                    const ok0 = await uploadChunk(file, fileId, 0, totalChunks);
-                    if (!ok0) throw new Error('cancelled');
-                    uploadedBytes += Math.min(CHUNK_SIZE, file.size);
-                    setEditProgress(Math.min(Math.round((uploadedBytes * 100) / totalBytes), 99));
-                }
-                for (let batchStart = 1; batchStart < totalChunks; batchStart += MAX_PARALLEL) {
-                    const batchEnd = Math.min(batchStart + MAX_PARALLEL, totalChunks);
-                    const promises = [];
-                    for (let chunkIndex = batchStart; chunkIndex < batchEnd; chunkIndex++) {
-                        promises.push(uploadChunk(file, fileId, chunkIndex, totalChunks));
-                    }
-                    const results = await Promise.all(promises);
-                    if (results.includes(false)) {
-                        throw new Error('cancelled');
-                    }
-                    uploadedBytes += (batchEnd - batchStart) * CHUNK_SIZE;
-                    setEditProgress(Math.min(Math.round((uploadedBytes * 100) / totalBytes), 99));
-                }
-
-                uploadedFilesMeta.push({
-                    fileName: file.name,
-                    fileId: fileId,
-                    size: file.size,
-                    mimeType: file.type
+                const key = `${file.name}:${file.size}:${file.lastModified}`;
+                fileByteOffset.set(key, 0);
+                await uploadFileViaTus({
+                    file,
+                    shareId: editing.id,
+                    relativePath: file.name,
+                    chunkSize: CHUNK_SIZE,
+                    signal: abortController.signal,
+                    onProgress: (sent) => {
+                        const prev = fileByteOffset.get(key) || 0;
+                        uploadedBytes += Math.max(0, sent - prev);
+                        fileByteOffset.set(key, sent);
+                        setEditProgress(Math.min(Math.round((uploadedBytes * 100) / totalBytes), 99));
+                    },
                 });
             }
 
-            // Call STAGE endpoint
-            const res = await axios.post(`${API_URL}/shares/${editing.id}/stage`, {
-                files: uploadedFilesMeta
-            });
-
-            if (res.data.success) {
-                setStagedFiles(prev => [...prev, ...res.data.stagedFiles]);
-                notify("Files scanned & ready to save", "success");
-            }
-
+            setEditProgress(100);
+            await refreshEditingFiles(editing.id);
+            notify('Files added', 'success');
         } catch (e: any) {
-            console.error(e);
-            notify(getUploadErrorMessage(e, 'Scan failed'), "error");
+            if (e?.name === 'AbortError' || e?.message?.includes('cancel')) {
+                notify('Upload cancelled', 'info');
+            } else {
+                console.error(e);
+                notify(getUploadErrorMessage(e, 'Upload failed'), 'error');
+            }
         } finally {
+            delete (window as any).__uploadAbortController;
             setIsStaging(false);
             setEditProgress(0);
             if (fileInputRef.current) fileInputRef.current.value = '';
@@ -333,12 +289,7 @@ export function MySharesView({ active }: { active: boolean }) {
                 );
             }
 
-            // Add Staged Files
-            if (stagedFiles.length > 0) {
-                fd.append('staged_files', JSON.stringify(stagedFiles));
-            }
-
-            // Update metadata
+            // Update metadata (files are committed immediately via TUS)
             const res = await fetch(`${API_URL}/shares/${editing.id}`, {
                 method: 'PUT',
                 credentials: 'include',
@@ -349,7 +300,6 @@ export function MySharesView({ active }: { active: boolean }) {
             if (!res.ok) throw new Error(json.error || 'Metadata update failed');
 
             setEditing(null);
-            setStagedFiles([]);
             load();
             notify("Changes saved", "success");
 
@@ -362,9 +312,25 @@ export function MySharesView({ active }: { active: boolean }) {
     };
 
     const submitResend = async () => {
-        await fetch(`${API_URL}/shares/${resending.id}/resend`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ recipients: resending.recipients, message: resending.message }) });
-        setResending(null);
-        notify("Email resent!", "success");
+        if (msCfg?.demoMode) {
+            notify('Email sending is disabled in demo mode.', 'info');
+            setResending(null);
+            return;
+        }
+        try {
+            const res = await fetch(`${API_URL}/shares/${resending.id}/resend`, {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ recipients: resending.recipients, message: resending.message }),
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(json.error || 'Failed to resend email');
+            setResending(null);
+            notify("Email resent!", "success");
+        } catch (e: any) {
+            notify(e?.message || 'Failed to resend email', 'error');
+        }
     };
 
     return (
@@ -400,11 +366,8 @@ export function MySharesView({ active }: { active: boolean }) {
                                 <h3 className="text-lg font-bold tracking-tight text-white md:text-xl flex items-center gap-2 flex-wrap">
                                     {s.name}
                                     {s.protected && <LockIcon className="w-4 h-4 text-yellow-500" />}
-                                    {s.is_live && (
-                                        <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800">Live</span>
-                                    )}
                                     {s.allow_recipient_uploads && (
-                                        <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-sky-950/60 text-sky-300 border border-sky-800">Reverse</span>
+                                        <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-sky-950/60 text-sky-300 border border-sky-800">File request</span>
                                     )}
                                 </h3>
                                 <div className="text-neutral-400 text-xs md:text-sm mt-1 flex gap-2 md:gap-3 flex-wrap">
@@ -443,13 +406,15 @@ export function MySharesView({ active }: { active: boolean }) {
                                 >
                                     <Edit className="w-5 h-5" />
                                 </button>
-                                <button
-                                    onClick={() => setResending(s)}
-                                    className="p-2 hover:bg-neutral-800 rounded text-neutral-400 hover:text-white transition"
-                                    title="Resend email"
-                                >
-                                    <Mail className="w-5 h-5" />
-                                </button>
+                                {!msCfg?.demoMode && (
+                                    <button
+                                        onClick={() => setResending(s)}
+                                        className="p-2 hover:bg-neutral-800 rounded text-neutral-400 hover:text-white transition"
+                                        title="Resend email"
+                                    >
+                                        <Mail className="w-5 h-5" />
+                                    </button>
+                                )}
                                 <button
                                     onClick={() => deleteShare(s.id)}
                                     className="p-2 hover:bg-red-500/10 rounded text-red-500 transition"
@@ -474,7 +439,7 @@ export function MySharesView({ active }: { active: boolean }) {
                             exit={{ opacity: 0, backdropFilter: "blur(0px)" }}
                             transition={{ duration: 0.2 }}
                             className="fixed inset-0 bg-black/80 z-[9999] flex items-center justify-center p-4 text-left"
-                            onClick={() => !isSaving && setEditing(null)}
+                            onClick={() => !isSaving && !isStaging && setEditing(null)}
                         >
                             <motion.div
                                 initial={{ scale: 0.95, opacity: 0, y: 20 }}
@@ -530,20 +495,25 @@ export function MySharesView({ active }: { active: boolean }) {
                                         <label className="label-form-compact">New Expiry Time</label>
                                         <div className="flex gap-2">
                                             <input
-                                                type="number" min="0" placeholder="-"
+                                                type="number"
+                                                min={msCfg?.allowNeverExpire === false || msCfg?.demoMode ? '1' : '0'}
+                                                placeholder="-"
                                                 className="input-field w-20 text-center"
                                                 value={editing.newExpirationVal === '' ? '' : (editing.newExpirationVal ?? '')}
                                                 onChange={e => {
                                                     const val = e.target.value;
+                                                    const parsed = parseInt(val, 10);
+                                                    const minVal = msCfg?.allowNeverExpire === false || msCfg?.demoMode ? 1 : 0;
                                                     setEditing({
                                                         ...editing,
-                                                        newExpirationVal: val === '' ? '' : parseInt(val),
+                                                        newExpirationVal: val === '' ? '' : (Number.isNaN(parsed) ? minVal : Math.max(minVal, parsed)),
                                                         newExpirationUnit: editing.newExpirationUnit || 'Days'
                                                     });
                                                 }}
                                                 onBlur={() => {
                                                     if (editing.newExpirationVal === '') {
-                                                        setEditing({ ...editing, newExpirationVal: 0 });
+                                                        const fallback = msCfg?.allowNeverExpire === false || msCfg?.demoMode ? 1 : 0;
+                                                        setEditing({ ...editing, newExpirationVal: fallback });
                                                     }
                                                 }}
                                             />
@@ -602,21 +572,12 @@ export function MySharesView({ active }: { active: boolean }) {
                                             isDirectory: false,
                                             size: f.size
                                         }));
-                                        const stagedItems: UploadItem[] = stagedFiles.map(f => ({
-                                            file: null, // It's on server now
-                                            path: f.originalName,
-                                            name: f.originalName,
-                                            id: f.tempId, // Use tempId for identification
-                                            isDirectory: false,
-                                            size: f.size,
-                                            isStaged: true // Vlaggetje om te weten dat hij staged is
-                                        }));
 
                                         // Sort and synthesize tree
-                                        const combined = sortFiles(synthesizeDirectoryItems([...dbItems, ...stagedItems]));
+                                        const combined = sortFiles(synthesizeDirectoryItems(dbItems));
 
                                         return (
-                                            <div className="bg-neutral-800/50 rounded-lg border border-neutral-700 overflow-hidden max-h-[300px] overflow-y-auto" style={{ "--indent-step": "24px" } as React.CSSProperties}>
+                                            <div className="bg-neutral-800/50 rounded-lg border border-neutral-700 overflow-hidden max-h-[min(42vh,280px)] overflow-y-auto sm:max-h-[min(48vh,380px)] lg:max-h-[min(55vh,520px)] xl:max-h-[min(60vh,640px)]" style={{ "--indent-step": "24px" } as React.CSSProperties}>
                                                 <style>{`@media (max-width: 768px) { [style*="--indent-step"] { --indent-step: 12px !important; } }`}</style>
                                                 {combined.length === 0 ? (
                                                     <p className="text-center text-neutral-500 py-8">No files in this share.</p>
@@ -632,11 +593,7 @@ export function MySharesView({ active }: { active: boolean }) {
                                                                     style={{ paddingLeft: `calc(${depth} * var(--indent-step, 12px))` }}
                                                                     onClick={() => {
                                                                         if (item.isDirectory) return;
-                                                                        if (item.isStaged) {
-                                                                            preview(`${API_URL}/shares/preview-stage/${item.id}`, item.name);
-                                                                        } else {
-                                                                            preview(`${API_URL}/shares/${editing.id}/files/${item.id}`, item.name);
-                                                                        }
+                                                                        preview(`${API_URL}/shares/${editing.id}/files/${item.id}`, item.name);
                                                                     }}
                                                                 >
                                                                     <div className="bg-black p-2 rounded-lg text-primary-300 font-bold text-xs uppercase text-center shrink-0 flex items-center justify-center min-w-[2.5rem]">
@@ -645,30 +602,26 @@ export function MySharesView({ active }: { active: boolean }) {
                                                                     </div>
                                                                     <div className="min-w-0">
                                                                         <p className={`font-medium truncate ${item.isDirectory ? 'text-primary-200' : 'text-neutral-200'}`}>
-                                                                            {item.name} {item.isStaged && <span className="text-[10px] bg-green-900/50 text-green-400 px-1.5 py-0.5 rounded ml-2 border border-green-800">New</span>}
+                                                                            {item.name}
                                                                         </p>
                                                                         {!item.isDirectory && <p className="text-xs text-neutral-500">{formatBytes(item.size)}</p>}
                                                                     </div>
                                                                 </div>
 
                                                                 <div className="flex items-center gap-1">
-                                                                    {!(item.isStaged && item.isDirectory) && (
-                                                                        <button
-                                                                            onClick={(e) => {
-                                                                                e.stopPropagation();
-                                                                                if (item.isDirectory) {
-                                                                                    deleteFolder(editing.id, item.path);
-                                                                                } else if (item.isStaged) {
-                                                                                    setStagedFiles(prev => prev.filter(p => p.tempId !== item.id));
-                                                                                } else {
-                                                                                    deleteFile(editing.id, item.id);
-                                                                                }
-                                                                            }}
-                                                                            className="p-2 text-neutral-500 hover:text-red-400 hover:bg-red-500/10 rounded transition"
-                                                                        >
-                                                                            <X className="w-4 h-4" />
-                                                                        </button>
-                                                                    )}
+                                                                    <button
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation();
+                                                                            if (item.isDirectory) {
+                                                                                deleteFolder(editing.id, item.path);
+                                                                            } else {
+                                                                                deleteFile(editing.id, item.id);
+                                                                            }
+                                                                        }}
+                                                                        className="p-2 text-neutral-500 hover:text-red-400 hover:bg-red-500/10 rounded transition"
+                                                                    >
+                                                                        <X className="w-4 h-4" />
+                                                                    </button>
                                                                 </div>
                                                             </div>
                                                         );
@@ -681,11 +634,11 @@ export function MySharesView({ active }: { active: boolean }) {
                                     {isStaging && (
                                         <div className="mt-2">
                                             <div className="flex justify-between text-xs text-neutral-400 mb-1">
-                                                <span>Scanning & Staging files...</span>
+                                                <span>Uploading files...</span>
                                                 <span>{editProgress}%</span>
                                             </div>
                                             <div className="w-full bg-neutral-800 rounded-full h-1.5">
-                                                <div className="bg-green-500 h-1.5 rounded-full transition-all duration-300" style={{ width: `${editProgress}%` }}></div>
+                                                <div className="bg-primary-500 h-1.5 rounded-full transition-all duration-300" style={{ width: `${editProgress}%` }}></div>
                                             </div>
                                         </div>
                                     )}

@@ -1,14 +1,21 @@
 import { promises as fs } from 'fs';
 
-/** ~268 megapixels (sharp's default is the same ballpark); guards against decompression bombs. */
-export const MAX_INPUT_PIXELS = 268402689;
+/** 50 megapixels cap; guards against PNG/WebP RGBA decompression bombs (~200 MB peak). */
+export const MAX_INPUT_PIXELS = 50_000_000;
 
 /** Formats we re-encode to drop EXIF/XMP/IPTC. HEIC/HEIF is skipped: prebuilt sharp has no HEVC encoder. */
 const STRIPPABLE_MIME = new Set(['image/jpeg', 'image/jpg', 'image/pjpeg', 'image/png', 'image/webp', 'image/tiff']);
+const STRIPPABLE_EXT_RE = /\.(?:jpe?g|png|webp|tiff?)$/i;
 
-export function isStrippableMime(mimeType: string | null | undefined): boolean {
-    if (!mimeType) return false;
-    return STRIPPABLE_MIME.has(mimeType.split(';')[0].trim().toLowerCase());
+export function isStrippableMime(mimeType: string | null | undefined, originalName?: string | null): boolean {
+    if (mimeType) {
+        const bare = mimeType.split(';')[0].trim().toLowerCase();
+        if (STRIPPABLE_MIME.has(bare)) return true;
+    }
+    if (originalName && STRIPPABLE_EXT_RE.test(originalName.trim())) {
+        return true;
+    }
+    return false;
 }
 
 export type ExifStripResult = { processed: boolean; width?: number; height?: number };
@@ -36,8 +43,12 @@ export { loadSharp };
  * keep the ICC colour profile, drop everything else (EXIF/GPS/XMP/IPTC).
  * Never throws: on failure the original file is left untouched and `processed` is false.
  */
-export async function stripExifIfNeeded(filePath: string, mimeType: string | null | undefined): Promise<ExifStripResult> {
-    if (!isStrippableMime(mimeType)) return { processed: false };
+export async function stripExifIfNeeded(
+    filePath: string,
+    mimeType: string | null | undefined,
+    originalName?: string | null
+): Promise<ExifStripResult> {
+    if (!isStrippableMime(mimeType, originalName)) return { processed: false };
     const sharp: any = await loadSharp();
     if (!sharp) return { processed: false };
 

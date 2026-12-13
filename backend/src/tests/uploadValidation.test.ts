@@ -14,6 +14,18 @@ describe('uploadValidation', () => {
         expect(checkExtension('x.php.jpg', ['.php'])).toBe(false);
     });
 
+    test('checkExtension blocks trailing whitespace, slashes, control chars, and trailing dots bypasses', () => {
+        expect(checkExtension('payload.exe ', ['.exe'])).toBe(false);
+        expect(checkExtension('archive.zip   ', ['.zip'])).toBe(false);
+        expect(checkExtension('payload.exe..', ['.exe'])).toBe(false);
+        expect(checkExtension('payload.exe . .', ['.exe'])).toBe(false);
+        expect(checkExtension('shell.php .jpg', ['.php'])).toBe(false);
+        expect(checkExtension('payload.exe/', ['.exe'])).toBe(false);
+        expect(checkExtension('dir/archive.zip/', ['.zip'])).toBe(false);
+        expect(checkExtension('payload.exe\t.', ['.exe'])).toBe(false);
+        expect(checkExtension('payload.exe\0.txt', ['.exe'])).toBe(false);
+    });
+
     test('getUploadBlocklist for guest never empty', () => {
         const list = getUploadBlocklist({ blockedExtensionsGuest: [] }, 'guest');
         expect(list.length).toBeGreaterThan(0);

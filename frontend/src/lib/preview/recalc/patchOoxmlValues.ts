@@ -1,4 +1,7 @@
 import JSZip from 'jszip';
+import { readZipEntryStringBounded } from '../safeZipRead';
+
+const PATCH_MAX_XML_BYTES = 16 * 1024 * 1024;
 
 export type PatchedCell = {
     sheetPath: string;
@@ -46,10 +49,11 @@ function buildInner(inner: string, p: PatchedCell): string {
     const vXml = p.v === '' && !p.t ? '' : `<v>${xmlEscape(p.v)}</v>`;
     let next = inner;
     if (/<v\b/i.test(next)) {
-        next = next.replace(/<v\b[^>]*>[\s\S]*?<\/v>/i, vXml);
+        // Handle both paired <v>…</v> and self-closing <v/>; function replacer keeps $& / $$ literal.
+        next = next.replace(/<v\b[^>]*?(?:\/>|>[\s\S]*?<\/v>)/i, () => vXml);
     } else if (vXml) {
         if (/<\/f>/i.test(next)) {
-            next = next.replace(/<\/f>/i, `</f>${vXml}`);
+            next = next.replace(/<\/f>/i, () => `</f>${vXml}`);
         } else {
             next = vXml + next;
         }
@@ -93,8 +97,19 @@ function patchOneCell(xml: string, p: PatchedCell): string {
     const rowNum = rowMatch[1];
     const cellXml = `<c r="${p.ref}"${p.t ? ` t="${p.t}"` : ''}>${vXml}</c>`;
 
-    // Prefer an existing <row r="N">…</row>
-    const rowRe = new RegExp(`(<row\\b[^>]*\\br="${rowNum}"[^>]*>)([\\s\\S]*?)(<\\/row>)`, 'i');
+    // Self-closing <row r="N" …/> must be expanded before matching paired <row>…</row>.
+    const scRowRe = new RegExp(`<row\\b([^>]*\\br="${rowNum}"[^>]*)/>`, 'i');
+    const scRow = scRowRe.exec(xml);
+    if (scRow) {
+        return (
+            xml.slice(0, scRow.index) +
+            `<row${scRow[1]}>${cellXml}</row>` +
+            xml.slice(scRow.index + scRow[0].length)
+        );
+    }
+
+    // Prefer an existing paired <row r="N">…</row>
+    const rowRe = new RegExp(`(<row\\b[^>]*\\br="${rowNum}"[^>]*?>)([\\s\\S]*?)(<\\/row>)`, 'i');
     const existingRow = rowRe.exec(xml);
     if (existingRow) {
         return (
@@ -109,7 +124,7 @@ function patchOneCell(xml: string, p: PatchedCell): string {
 
     // Or create a new row before </sheetData>
     if (/<\/sheetData>/i.test(xml)) {
-        return xml.replace(/<\/sheetData>/i, `<row r="${rowNum}">${cellXml}</row></sheetData>`);
+        return xml.replace(/<\/sheetData>/i, () => `<row r="${rowNum}">${cellXml}</row></sheetData>`);
     }
     return xml;
 }
@@ -134,7 +149,7 @@ export async function patchOoxmlCachedValues(
     for (const [path, list] of bySheet) {
         const file = zip.file(path);
         if (!file) continue;
-        let xml = await file.async('string');
+        let xml = await readZipEntryStringBounded(file, PATCH_MAX_XML_BYTES);
         for (const p of list) {
             xml = patchOneCell(xml, p);
         }

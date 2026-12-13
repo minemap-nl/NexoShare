@@ -7,8 +7,6 @@ import {
 import axios from 'axios';
 import { API_URL } from '../api/constants';
 import {
-    computeChunkHash,
-    getBackoffDelay,
     getUploadErrorMessage,
     generateUUID,
     sortFiles,
@@ -16,7 +14,10 @@ import {
     traverseFileTree,
     processHandle,
     formatBytes,
+    uploadFileViaTus,
+    resolveTusChunkSize,
 } from '../lib';
+import { pollUploadScanStatus } from '../lib/uploadScanPoll';
 import type { UploadItem } from '../types/upload';
 import { useAppConfig } from '../context/AppConfigContext';
 import { useUI } from '../context/UIContext';
@@ -44,6 +45,8 @@ export function GuestUploadPage({ id: idProp, embedded = false }: { id?: string;
     const [uploading, setUploading] = useState(false);
     const [finalizing, setFinalizing] = useState(false);
     const [success, setSuccess] = useState(false);
+    /** True when scan soft-timed out as pending (files received; ClamAV still running). */
+    const [successScanPending, setSuccessScanPending] = useState(false);
     const [progress, setProgress] = useState(0);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const folderInputRef = useRef<HTMLInputElement>(null);
@@ -127,19 +130,19 @@ export function GuestUploadPage({ id: idProp, embedded = false }: { id?: string;
         return () => window.removeEventListener('beforeunload', handleBeforeUnload);
     }, []);
 
+
     const handleUpload = async () => {
         setUploading(true);
         setProgress(0);
         (window as any).__uploading = true;
 
-
         try {
             const cfg = guestCfg;
             const k = 1024;
-            const sizeMap: any = { 'KB': k, 'MB': k * k, 'GB': k * k * k, 'TB': k * k * k * k };
+            const sizeMap: Record<string, number> = { KB: k, MB: k * k, GB: k * k * k, TB: k * k * k * k };
             const chunkSizeVal = (cfg?.chunkSizeVal as number) || 20;
             const chunkSizeUnit = (cfg?.chunkSizeUnit as string) || 'MB';
-            const CHUNK_SIZE = chunkSizeVal * (sizeMap[chunkSizeUnit] || sizeMap['MB']);
+            const CHUNK_SIZE = resolveTusChunkSize(chunkSizeVal * (sizeMap[chunkSizeUnit] || sizeMap.MB));
 
             const uploadableFiles = filesRef.current.filter(f => !f.isDirectory && f.file && !f.cancelled);
             if (uploadableFiles.length === 0) {
@@ -147,123 +150,74 @@ export function GuestUploadPage({ id: idProp, embedded = false }: { id?: string;
                 return;
             }
 
-            const initRes = await axios.post(`${API_URL}/public/reverse/${id}/init`, {
-                fileNames: uploadableFiles.map((item) => item.path || item.name),
+            // Scoped Bearer for TUS + status poll (works for open and password-unlocked reverse shares).
+            const tokenRes = await axios.post(`${API_URL}/public/shares/${id}/upload-token`, {
+                password: password || undefined,
             });
-            if (!initRes.data.success) throw new Error('Init failed');
-            const uploadedFilesMeta = [];
-            const totalUploadSize = uploadableFiles.reduce((acc, f) => acc + f.size, 0);
-            let uploadedBytes = 0;
+            const shareToken = String(tokenRes.data?.uploadToken || '');
+            if (!shareToken) throw new Error('Could not obtain upload token');
 
-            // Abort controller for guest uploads
+            const totalUploadSize = Math.max(uploadableFiles.reduce((acc, f) => acc + f.size, 0), 1);
+            let uploadedBytes = 0;
+            const fileByteOffset = new Map<string, number>();
+            const committedFileIds: string[] = [];
+
             const abortController = new AbortController();
             (window as any).__uploadAbortController = abortController;
 
-            const uploadChunk = async (file: File, fileId: string, chunkIndex: number, _totalChunks: number): Promise<boolean> => {
-                const start = chunkIndex * CHUNK_SIZE;
-                const end = Math.min(start + CHUNK_SIZE, file.size);
-                const chunk = file.slice(start, end);
-                
-                const chunkHash = await computeChunkHash(chunk);
-
-                let attempts = 0;
-                const maxAttempts = 10;
-                while (attempts < maxAttempts) {
-                    const fd = new FormData();
-                    fd.append('chunk', chunk);
-                    fd.append('chunkIndex', chunkIndex.toString());
-                    fd.append('fileName', file.name);
-                    fd.append('fileId', fileId);
-                    fd.append('chunkHash', chunkHash);
-
-                    try {
-                        await axios.post(`${API_URL}/public/reverse/${id}/chunk`, fd, {
-                            headers: { 'X-Chunk-Size': CHUNK_SIZE.toString() },
-                            signal: abortController.signal
-                        });
-                        return true;
-                    } catch (err: any) {
-                        attempts++;
-                        if (err.name === 'AbortError' || err.message?.includes('cancel')) return false;
-                        if (err.response?.status === 400 || err.response?.status === 413) throw err;
-                        if (attempts >= maxAttempts) throw new Error('Upload failed');
-                        await new Promise(res => setTimeout(res, getBackoffDelay(attempts)));
-                    }
-                }
-                return false;
-            };
-
-            const MAX_PARALLEL = 3;
-            
             for (const item of uploadableFiles) {
-                // Check if cancelled (use ref — state would be stale inside this async loop)
                 const currentFileState = filesRef.current.find(f => f.id === item.id);
                 if (!currentFileState || currentFileState.cancelled) continue;
-                
-                const file = item.file as File;
-                const fileId = generateUUID();
-                const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
 
-                if (totalChunks > 0) {
-                    const ok0 = await uploadChunk(file, fileId, 0, totalChunks);
-                    if (!ok0) throw new Error('cancelled');
-                    uploadedBytes += Math.min(CHUNK_SIZE, file.size);
-                    setProgress(Math.min(Math.round((uploadedBytes * 100) / totalUploadSize), 99));
-                    setFiles(prev => prev.map(f =>
-                        f.id === item.id
-                            ? { ...f, uploadProgress: Math.min(Math.round((1 / totalChunks) * 100), 99) }
-                            : f
-                    ));
-                }
-                for (let batchStart = 1; batchStart < totalChunks; batchStart += MAX_PARALLEL) {
-                    const batchEnd = Math.min(batchStart + MAX_PARALLEL, totalChunks);
-                    const promises = [];
-                    for (let chunkIndex = batchStart; chunkIndex < batchEnd; chunkIndex++) {
-                        promises.push(uploadChunk(file, fileId, chunkIndex, totalChunks));
-                    }
-                    const results = await Promise.all(promises);
-                    if (results.includes(false)) {
-                        throw new Error('cancelled');
-                    }
-                    uploadedBytes += (batchEnd - batchStart) * CHUNK_SIZE;
-                    setProgress(Math.min(Math.round((uploadedBytes * 100) / totalUploadSize), 99));
-                    
-                    setFiles(prev => prev.map(f => 
-                        f.id === item.id 
-                            ? { ...f, uploadProgress: Math.min(Math.round(((batchEnd) / totalChunks) * 100), 99) }
-                            : f
-                    ));
-                }
-                
-                const fileState = filesRef.current.find(f => f.id === item.id);
-                if (!fileState?.cancelled) {
-                    uploadedFilesMeta.push({ fileName: file.name, originalName: item.path, fileId: fileId, size: file.size, mimeType: file.type });
-                }
+                const file = item.file as File;
+                fileByteOffset.set(item.id, 0);
+
+                const { fileId } = await uploadFileViaTus({
+                    file,
+                    shareId: String(id),
+                    relativePath: item.path || item.name,
+                    chunkSize: CHUNK_SIZE,
+                    signal: abortController.signal,
+                    auth: { shareToken, bearer: shareToken },
+                    onProgress: (sent, total) => {
+                        const prev = fileByteOffset.get(item.id) || 0;
+                        uploadedBytes += Math.max(0, sent - prev);
+                        fileByteOffset.set(item.id, sent);
+                        setProgress(Math.min(Math.round((uploadedBytes * 100) / totalUploadSize), 99));
+                        setFiles(prev => prev.map(f =>
+                            f.id === item.id
+                                ? { ...f, uploadProgress: total > 0 ? Math.min(Math.round((sent / total) * 100), 99) : 0 }
+                                : f
+                        ));
+                    },
+                });
+
+                if (fileId) committedFileIds.push(fileId);
+                setFiles(prev => prev.map(f => (f.id === item.id ? { ...f, uploadProgress: 100 } : f)));
             }
 
-            setProgress(99);
-            setFinalizing(true);
-            
-            if (uploadedFilesMeta.length === 0) {
+            if (committedFileIds.length === 0) {
                 setFiles([]);
                 notify('Upload cancelled', 'info');
                 return;
             }
 
-            try {
-                await axios.post(`${API_URL}/public/reverse/${id}/finalize`, { files: uploadedFilesMeta });
-            } catch (err: any) {
-                const status = err?.response?.status;
-                if (status === 503 || status === 504 || status === 502) {
-                    await new Promise(res => setTimeout(res, getBackoffDelay(1)));
-                    await axios.post(`${API_URL}/public/reverse/${id}/finalize`, { files: uploadedFilesMeta });
-                } else {
-                    throw err;
-                }
+            setProgress(99);
+            setFinalizing(true);
+            let anyPending = false;
+            for (const fileId of committedFileIds) {
+                // Soft-timeout returns `pending` (files received; scan continues server-side).
+                const status = await pollUploadScanStatus({
+                    apiUrl: API_URL,
+                    fileId,
+                    shareToken,
+                    signal: abortController.signal,
+                });
+                if (status === 'pending') anyPending = true;
             }
             setFinalizing(false);
+            setSuccessScanPending(anyPending);
             setSuccess(true);
-
         } catch (e: any) {
             if (e.name === 'AbortError' || e.message?.includes('cancel')) {
                 setFiles(prev => prev.map(f => ({ ...f, cancelled: false, uploadProgress: 0 })));
@@ -271,7 +225,7 @@ export function GuestUploadPage({ id: idProp, embedded = false }: { id?: string;
                 return;
             }
             const msg = getUploadErrorMessage(e, 'Error during upload');
-            notify(msg, "error");
+            notify(msg, 'error');
         } finally {
             delete (window as any).__uploadAbortController;
             delete (window as any).__uploading;
@@ -306,7 +260,11 @@ export function GuestUploadPage({ id: idProp, embedded = false }: { id?: string;
             <div className="bg-neutral-900 p-8 rounded-2xl border border-neutral-800 text-center max-w-md w-full anim-scale mb-8">
                 <Check className="w-16 h-16 text-green-500 mx-auto mb-4" />
                 <h1 className="heading-section">Thanks!</h1>
-                <p className="text-neutral-400 mt-2">Your files have been sent successfully.</p>
+                <p className="text-neutral-400 mt-2">
+                    {successScanPending
+                        ? 'Your files were received and are still being checked. You can close this page.'
+                        : 'Your files have been sent successfully.'}
+                </p>
 
                 {/* Toon custom bericht indien aanwezig */}
                 {info && info.thankYouMessage && (
@@ -327,6 +285,11 @@ export function GuestUploadPage({ id: idProp, embedded = false }: { id?: string;
                     <div className="w-16 h-16 bg-primary/20 rounded-2xl flex items-center justify-center mx-auto mb-4"><Upload className="w-8 h-8 text-primary-400" /></div>
                     <h1 className="heading-section">{info.name}</h1>
                     <p className="text-neutral-400">Upload files to this folder.</p>
+                    {info.message && (
+                        <p className="mt-4 rounded-xl border border-neutral-800 bg-black/40 px-4 py-3 text-sm text-neutral-200 text-left whitespace-pre-wrap break-words">
+                            {String(info.message)}
+                        </p>
+                    )}
                 </div>
                 {!unlocked ? (
                     <form
@@ -412,7 +375,7 @@ export function GuestUploadPage({ id: idProp, embedded = false }: { id?: string;
                         {files.length > 0 && (
                             <div className="mt-2 bg-neutral-900 rounded-2xl border border-neutral-800 overflow-hidden shadow-xl" style={{ "--indent-step": "24px" } as React.CSSProperties}>
                                 <style>{`@media (max-width: 768px) { [style*="--indent-step"] { --indent-step: 12px !important; } }`}</style>
-                                <div className="max-h-[300px] overflow-y-auto">
+                                <div className="max-h-[min(42vh,280px)] overflow-y-auto sm:max-h-[min(48vh,380px)] lg:max-h-[min(55vh,520px)] xl:max-h-[min(60vh,640px)]">
                                     {files.filter(f => !f.cancelled || uploading).map((item) => {
                                         const segments = item.path.split('/');
                                         const depth = Math.max(0, segments.length - 1);

@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
     Loader2, Folder, File as FileIcon, ArrowLeft, ShieldAlert, Archive, AlertTriangle,
 } from 'lucide-react';
 import { formatBytes } from '../../lib';
 import { fileExtension, getPreviewKind } from '../../lib/previewFileType';
+import { fetchPreviewBytes } from '../../lib/preview/fetchPreviewBytes';
+import { readZipEntryBytesBounded, ZipInflateLimitError } from '../../lib/preview/safeZipRead';
 import ImagePreview from './ImagePreview';
 import VideoPreview from './VideoPreview';
 import AudioPreview from './AudioPreview';
@@ -29,6 +31,7 @@ const MAX_TOTAL_UNCOMPRESSED = ARCHIVE_MAX_TOTAL_UNCOMPRESSED;
 
 type ZipEntry = {
     path: string;
+    rawPath: string;
     name: string;
     size: number;
     isDirectory: boolean;
@@ -65,39 +68,40 @@ const ArchivePreview: React.FC<ArchivePreviewProps> = ({ file, archiveName }) =>
     const [cwd, setCwd] = useState('');
     const [active, setActive] = useState<{ name: string; blob: Blob } | null>(null);
     const [extracting, setExtracting] = useState(false);
+    const errorTimerRef = useRef<number | null>(null);
 
     useEffect(() => {
-        let cancelled = false;
+        return () => {
+            if (errorTimerRef.current !== null) window.clearTimeout(errorTimerRef.current);
+        };
+    }, []);
+
+    useEffect(() => {
+        const ac = new AbortController();
         const load = async () => {
             setLoading(true);
             setError(null);
             setActive(null);
             setCwd('');
             try {
-                let data: ArrayBuffer;
-                if (typeof file === 'string') {
-                    const res = await fetch(file, { credentials: 'include' });
-                    if (!res.ok) throw new Error('Could not download archive');
-                    const len = Number(res.headers.get('content-length') || 0);
-                    if (len > MAX_ARCHIVE_BYTES) throw new Error('Archive is too large to preview safely');
-                    data = await res.arrayBuffer();
-                } else {
-                    if (file.size > MAX_ARCHIVE_BYTES) throw new Error('Archive is too large to preview safely');
-                    data = await file.arrayBuffer();
-                }
-                if (data.byteLength > MAX_ARCHIVE_BYTES) throw new Error('Archive is too large to preview safely');
+                const data = await fetchPreviewBytes({
+                    source: file,
+                    maxBytes: MAX_ARCHIVE_BYTES,
+                    signal: ac.signal,
+                });
+                if (ac.signal.aborted) return;
 
                 const loaded = await JSZip.loadAsync(data);
                 const listed: ZipEntry[] = [];
                 let count = 0;
                 let totalUncompressed = 0;
                 for (const [rawPath, entry] of Object.entries(loaded.files)) {
-                    const path = sanitizeZipPath(rawPath);
-                    if (!path) continue;
                     count++;
                     if (count > MAX_ENTRIES) {
                         throw new Error(`Archive has too many entries (max ${MAX_ENTRIES})`);
                     }
+                    const path = sanitizeZipPath(rawPath);
+                    if (!path) continue;
                     const name = path.split('/').pop() || path;
                     const size = (entry as any)._data?.uncompressedSize ?? 0;
                     if (!entry.dir && typeof size === 'number' && size > 0) {
@@ -110,22 +114,23 @@ const ArchivePreview: React.FC<ArchivePreviewProps> = ({ file, archiveName }) =>
                     }
                     listed.push({
                         path,
+                        rawPath,
                         name,
                         size,
                         isDirectory: entry.dir || path.endsWith('/'),
                     });
                 }
-                if (cancelled) return;
+                if (ac.signal.aborted) return;
                 setZip(loaded);
                 setEntries(listed.filter((e) => !e.isDirectory || e.path.endsWith('/')));
             } catch (e: any) {
-                if (!cancelled) setError(e?.message || 'Failed to open archive');
+                if (!ac.signal.aborted) setError(e?.message || 'Failed to open archive');
             } finally {
-                if (!cancelled) setLoading(false);
+                if (!ac.signal.aborted) setLoading(false);
             }
         };
         void load();
-        return () => { cancelled = true; };
+        return () => { ac.abort(); };
     }, [file]);
 
     const visible = useMemo(() => {
@@ -143,6 +148,7 @@ const ArchivePreview: React.FC<ArchivePreviewProps> = ({ file, archiveName }) =>
                     if (top && !folders.has(top)) {
                         folders.set(top, {
                             path: `${cwd}/${top}`,
+                            rawPath: `${cwd}/${top}/`,
                             name: top,
                             size: 0,
                             isDirectory: true,
@@ -155,7 +161,7 @@ const ArchivePreview: React.FC<ArchivePreviewProps> = ({ file, archiveName }) =>
                 if (e.path.includes('/')) {
                     const top = e.path.split('/')[0];
                     if (!folders.has(top)) {
-                        folders.set(top, { path: top, name: top, size: 0, isDirectory: true });
+                        folders.set(top, { path: top, rawPath: `${top}/`, name: top, size: 0, isDirectory: true });
                     }
                     continue;
                 }
@@ -175,35 +181,38 @@ const ArchivePreview: React.FC<ArchivePreviewProps> = ({ file, archiveName }) =>
             return;
         }
         const kind = getPreviewKind(entry.name);
-        if (kind === 'restricted' || kind === 'archive' || kind === 'unknown') {
+        if (kind === 'restricted' || kind === 'archive' || kind === 'unknown' || kind === 'html') {
             setError(
-                kind === 'restricted'
-                    ? 'This file type cannot be previewed for security reasons.'
+                kind === 'restricted' || kind === 'html'
+                    ? 'This file type cannot be previewed inside archives for security reasons.'
                     : kind === 'archive'
                         ? 'Nested archives are not opened in preview.'
                         : 'No preview available for this file type.'
             );
-            // Clear soft errors after a beat if they clicked a non-previewable file
-            window.setTimeout(() => setError(null), 3500);
+            if (errorTimerRef.current !== null) window.clearTimeout(errorTimerRef.current);
+            errorTimerRef.current = window.setTimeout(() => setError(null), 3500);
             return;
         }
         setExtracting(true);
         try {
-            const zEntry = zip.file(entry.path);
+            const zEntry = zip.file(entry.rawPath) || zip.file(entry.path);
             if (!zEntry) throw new Error('Entry not found');
             const uSize = (zEntry as any)._data?.uncompressedSize;
             if (typeof uSize === 'number' && uSize > MAX_ENTRY_UNCOMPRESSED) {
                 throw new Error(`File is too large to extract (max ${formatBytes(MAX_ENTRY_UNCOMPRESSED)})`);
             }
-            const blob = await zEntry.async('blob');
-            if (blob.size > MAX_ENTRY_UNCOMPRESSED) {
-                throw new Error(`File is too large to extract (max ${formatBytes(MAX_ENTRY_UNCOMPRESSED)})`);
-            }
-            const typed = new Blob([blob], { type: mimeForName(entry.name) || blob.type || 'application/octet-stream' });
+            const rawBytes = await readZipEntryBytesBounded(zEntry, MAX_ENTRY_UNCOMPRESSED);
+            const typed = new Blob([new Uint8Array(rawBytes)], {
+                type: mimeForName(entry.name) || 'application/octet-stream',
+            });
             setActive({ name: entry.name, blob: typed });
             setError(null);
         } catch (e: any) {
-            setError(e?.message || 'Could not extract file');
+            if (e instanceof ZipInflateLimitError) {
+                setError(`File is too large to extract (max ${formatBytes(MAX_ENTRY_UNCOMPRESSED)})`);
+            } else {
+                setError(e?.message || 'Could not extract file');
+            }
         } finally {
             setExtracting(false);
         }
@@ -217,9 +226,9 @@ const ArchivePreview: React.FC<ArchivePreviewProps> = ({ file, archiveName }) =>
             case 'video': return <VideoPreview file={active.blob} />;
             case 'audio': return <AudioPreview file={active.blob} />;
             case 'pdf': return <PDFPreview file={active.blob} />;
-            case 'excel': return <ExcelPreview file={active.blob} />;
-            case 'word': return <WordPreview file={active.blob} />;
-            case 'powerpoint': return <PowerPointPreview file={active.blob} />;
+            case 'excel': return <ExcelPreview file={active.blob} fileName={active.name} />;
+            case 'word': return <WordPreview file={active.blob} fileName={active.name} />;
+            case 'powerpoint': return <PowerPointPreview file={active.blob} fileName={active.name} />;
             case 'text': return <TextPreview file={active.blob} fileName={active.name} />;
             case 'restricted':
                 return (
@@ -320,7 +329,7 @@ const ArchivePreview: React.FC<ArchivePreviewProps> = ({ file, archiveName }) =>
                 )}
                 {visible.map((entry) => {
                     const kind = entry.isDirectory ? 'folder' : getPreviewKind(entry.name);
-                    const previewable = !entry.isDirectory && !['restricted', 'archive', 'unknown'].includes(kind);
+                    const previewable = !entry.isDirectory && !['restricted', 'archive', 'unknown', 'html'].includes(kind);
                     return (
                         <button
                             key={entry.path}

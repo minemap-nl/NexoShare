@@ -17,7 +17,7 @@ on:
       tag:
         description: "Bestaande tag om opnieuw te bouwen (alleen bij rebuild-existing-tag)"
         required: false
-        default: v1.06.01
+        default: v1.08.00
         type: string
 
 permissions:
@@ -50,12 +50,20 @@ jobs:
 
       - name: Bepaal versienummer
         id: versioning
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ "${{ inputs.mode }}" = "rebuild-existing-tag" ]; then
-              NEW_TAG="${{ inputs.tag }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${INPUT_MODE}" = "rebuild-existing-tag" ]; then
+              if ! printf '%s' "${INPUT_TAG}" | grep -Eq '^v?\.?[0-9]+\.[0-9]+\.[0-9]+$'; then
+                echo "Ongeldige tag: ${INPUT_TAG}" >&2
+                exit 1
+              fi
+              NEW_TAG="${INPUT_TAG}"
               NEW_TAG="${NEW_TAG#v}"
               NEW_TAG="${NEW_TAG#.}"
               NEW_TAG="v${NEW_TAG}"
@@ -94,7 +102,7 @@ jobs:
           echo "NEW_TAG=$NEW_TAG" >> "$GITHUB_ENV"
           echo "NEW_VERSION=$NEW_VERSION" >> "$GITHUB_ENV"
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.mode }}" = "dry-run-build" ]; then
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_MODE}" = "dry-run-build" ]; then
             echo "PUSH_IMAGE=false" >> "$GITHUB_ENV"
           else
             echo "PUSH_IMAGE=true" >> "$GITHUB_ENV"

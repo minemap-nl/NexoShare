@@ -15,6 +15,7 @@
       "matchFileNames": [
         "frontend/package.json",
         "backend/package.json",
+        "shared/package.json",
         "package.json"
       ],
       "groupName": "all non-major dependencies",

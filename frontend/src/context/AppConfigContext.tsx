@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { API_URL } from '../api/constants';
 import { CONFIG_CHANGED_EVENT } from '../lib';
-import { applyBrandCssVariables, applyDocumentFavicon } from '../lib/brandingDocument';
+import { applyDocumentFavicon } from '../lib/brandingDocument';
 
 export type AppConfigContextType = {
     config: any;
@@ -48,10 +48,6 @@ export function AppConfigProvider({ children }: { children: React.ReactNode }) {
     useEffect(() => {
         applyDocumentFavicon(config?.faviconUrl);
     }, [config?.faviconUrl]);
-
-    useEffect(() => {
-        applyBrandCssVariables(config?.brandPrimary);
-    }, [config?.brandPrimary]);
 
     return (
         <AppConfigContext.Provider value={{ config, refreshConfig, loading }}>

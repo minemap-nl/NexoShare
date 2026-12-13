@@ -41,7 +41,9 @@ const PowerPointPreview: React.FC<PowerPointPreviewProps> = ({
     onDownload,
 }) => {
     const { config } = useAppConfig();
+    const disableSilurus = config?.disableSilurusPreview === true;
     const hostRef = useRef<HTMLDivElement>(null);
+    const thumbStripRef = useRef<HTMLElement>(null);
     const destroyRef = useRef<(() => void) | null>(null);
     const scrollToRef = useRef<((i: number) => void) | null>(null);
     const renderThumbRef = useRef<
@@ -62,8 +64,8 @@ const PowerPointPreview: React.FC<PowerPointPreviewProps> = ({
     const hint = nameHint(file, fileName);
 
     useEffect(() => {
-        prefetchSilurusPptx('intent');
-    }, []);
+        if (!disableSilurus) prefetchSilurusPptx('intent');
+    }, [disableSilurus]);
 
     useEffect(() => {
         if (!loading) return;
@@ -107,7 +109,7 @@ const PowerPointPreview: React.FC<PowerPointPreviewProps> = ({
                 const killed = gateOfficePreview({
                     fileName: hint || 'deck.pptx',
                     kind: 'powerpoint',
-                    config,
+                    config: { disableSilurusPreview: disableSilurus },
                 });
                 if (!killed.ok) {
                     setError(killed.message);
@@ -130,7 +132,7 @@ const PowerPointPreview: React.FC<PowerPointPreviewProps> = ({
                     fileName: hint || 'deck.pptx',
                     kind: 'powerpoint',
                     bytes,
-                    config,
+                    config: { disableSilurusPreview: disableSilurus },
                 });
                 if (!gated.ok) {
                     setError(gated.message);
@@ -196,57 +198,67 @@ const PowerPointPreview: React.FC<PowerPointPreviewProps> = ({
             destroyRef.current?.();
             destroyRef.current = null;
         };
-    }, [file, knownSizeBytes, hint, config]);
+    }, [file, knownSizeBytes, hint, disableSilurus]);
 
     // Lazy low-res thumbs (vertical strip)
     useEffect(() => {
         if (!thumbsReady || !slideCount || !renderThumbRef.current) return;
-        const root = document.querySelector('[data-testid="pptx-thumb-strip"]');
+        const root = thumbStripRef.current;
         if (!root) return;
+        let cancelled = false;
         const slots = [...root.querySelectorAll<HTMLCanvasElement>('[data-thumb-slot]')];
         const renderThumb = renderThumbRef.current;
         const io = new IntersectionObserver(
             (entries) => {
                 for (const entry of entries) {
-                    if (!entry.isIntersecting) continue;
+                    if (!entry.isIntersecting || cancelled) continue;
                     const canvas = entry.target as HTMLCanvasElement;
                     const idx = Number(canvas.dataset.slideIndex);
                     if (!Number.isFinite(idx) || canvas.dataset.loaded === '1') continue;
                     canvas.dataset.loaded = '1';
                     void (async () => {
-                        const bmp = await renderThumb(idx, 120);
-                        if (!bmp) {
-                            const ctx = canvas.getContext('2d');
-                            if (ctx) {
-                                canvas.width = 120;
-                                canvas.height = 68;
-                                ctx.fillStyle = '#27272a';
-                                ctx.fillRect(0, 0, 120, 68);
-                                ctx.fillStyle = '#a1a1aa';
-                                ctx.font = '11px sans-serif';
-                                ctx.fillText('n/a', 48, 38);
+                        try {
+                            const bmp = await renderThumb(idx, 120);
+                            if (cancelled) {
+                                bmp?.close();
+                                return;
                             }
-                            return;
+                            if (!bmp) {
+                                const ctx = canvas.getContext('2d');
+                                if (ctx) {
+                                    canvas.width = 120;
+                                    canvas.height = 68;
+                                    ctx.fillStyle = '#27272a';
+                                    ctx.fillRect(0, 0, 120, 68);
+                                    ctx.fillStyle = '#a1a1aa';
+                                    ctx.font = '11px sans-serif';
+                                    ctx.fillText('n/a', 48, 38);
+                                }
+                                return;
+                            }
+                            canvas.width = bmp.width;
+                            canvas.height = bmp.height;
+                            canvas.getContext('2d')?.drawImage(bmp, 0, 0);
+                            bmp.close();
+                        } catch {
+                            /* ignore thumbnail render error */
                         }
-                        canvas.width = bmp.width;
-                        canvas.height = bmp.height;
-                        canvas.getContext('2d')?.drawImage(bmp, 0, 0);
-                        bmp.close();
                     })();
                 }
             },
             { root, rootMargin: '80px', threshold: 0.01 }
         );
         for (const c of slots) io.observe(c);
-        return () => io.disconnect();
+        return () => {
+            cancelled = true;
+            io.disconnect();
+        };
     }, [thumbsReady, slideCount]);
 
     // Keep active thumb visible in the rail
     useEffect(() => {
         if (!ready || slideCount <= 0) return;
-        const el = document.querySelector(
-            `[data-testid="pptx-thumb-strip"] [data-slide-index="${activeSlide}"]`
-        );
+        const el = thumbStripRef.current?.querySelector(`[data-slide-index="${activeSlide}"]`);
         el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }, [activeSlide, ready, slideCount]);
 
@@ -293,6 +305,7 @@ const PowerPointPreview: React.FC<PowerPointPreviewProps> = ({
             >
                 {ready && !error && slideCount > 0 && (
                     <nav
+                        ref={thumbStripRef}
                         className="z-[1] flex w-[7.25rem] shrink-0 flex-col overflow-y-auto overscroll-contain border-r border-neutral-800 bg-[#141416] py-2"
                         data-testid="pptx-thumb-strip"
                         aria-label="Slide thumbnails"

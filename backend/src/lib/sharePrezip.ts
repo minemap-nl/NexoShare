@@ -22,13 +22,18 @@ export function getZipPath(zipsDir: string, type: PrezipType, id: string): strin
     return path.join(zipsDir, `${type}_${id}.zip`);
 }
 
-export function getZipTempPath(zipsDir: string, type: PrezipType, id: string): string {
-    return path.join(zipsDir, `${type}_${id}.zip.tmp`);
+export function getZipTempPath(zipsDir: string, type: PrezipType, id: string, uniqueToken?: string): string {
+    const suffix = uniqueToken ? `.${uniqueToken}` : '';
+    return path.join(zipsDir, `${type}_${id}${suffix}.zip.tmp`);
 }
 
-export function computeManifest(files: { id: number; size: number | string; storage_path: string }[]): string {
+export function computeManifest(
+    files: { id: number; size: number | string; storage_path: string; original_name?: string | null; folder_id?: string | null }[]
+): string {
     const sorted = [...files].sort((a, b) => a.id - b.id);
-    const payload = sorted.map((f) => `${f.id}:${f.size}:${f.storage_path}`).join('|');
+    const payload = sorted
+        .map((f) => `${f.id}:${f.size}:${f.storage_path}:${f.folder_id ?? ''}:${f.original_name ?? ''}`)
+        .join('|');
     return createHash('sha256').update(payload).digest('hex').slice(0, 64);
 }
 
@@ -63,12 +68,18 @@ function tableForType(type: PrezipType): string {
 async function queryFiles(pool: Pool, type: PrezipType, id: string) {
     if (type === 'share') {
         return pool.query(
-            'SELECT id, size, storage_path, original_name, mime_type, folder_id FROM files WHERE share_id = $1 ORDER BY id',
+            `SELECT id, size, storage_path, original_name, mime_type, folder_id
+             FROM files
+             WHERE share_id = $1 AND (scan_status IS NULL OR scan_status = 'clean')
+             ORDER BY id`,
             [id]
         );
     }
     return pool.query(
-        'SELECT id, size, storage_path, original_name, mime_type, folder_id FROM files WHERE reverse_share_id = $1 ORDER BY id',
+        `SELECT id, size, storage_path, original_name, mime_type, folder_id
+         FROM files
+         WHERE reverse_share_id = $1 AND (scan_status IS NULL OR scan_status = 'clean')
+         ORDER BY id`,
         [id]
     );
 }
@@ -88,9 +99,8 @@ async function queryShareFolders(pool: Pool, type: PrezipType, id: string): Prom
 
 export async function invalidatePrezip(pool: Pool, zipsDir: string, type: PrezipType, id: string): Promise<void> {
     const zipPath = getZipPath(zipsDir, type, id);
-    const tmpPath = getZipTempPath(zipsDir, type, id);
     await fs.unlink(zipPath).catch(() => {});
-    await fs.unlink(tmpPath).catch(() => {});
+    // Note: do not unlink per-build unique .zip.tmp files here; active builds clean up their own tmpPath.
     await pool.query(
         `UPDATE ${tableForType(type)} SET prezip_status = NULL, prezip_manifest = NULL, prezip_size = NULL WHERE id = $1`,
         [id]
@@ -130,6 +140,8 @@ export async function buildPrezip(
     ]);
 
     await prezipQueue.wait();
+    const tmpToken = `${zipVersionAtStart}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const tmpPath = getZipTempPath(zipsDir, type, id, tmpToken);
     try {
         const check = await pool.query(`SELECT prezip_manifest FROM ${table} WHERE id = $1`, [id]);
         if (check.rows[0]?.prezip_manifest !== manifest) {
@@ -138,12 +150,25 @@ export async function buildPrezip(
 
         await fs.mkdir(zipsDir, { recursive: true });
         const zipPath = getZipPath(zipsDir, type, id);
-        const tmpPath = getZipTempPath(zipsDir, type, id);
         await fs.unlink(tmpPath).catch(() => {});
 
         const totalSize = files.reduce((acc: number, f: { size: number | string }) => acc + parseInt(String(f.size), 10), 0);
         const useCompression = totalSize < 100 * 1024 * 1024;
         const folders = await queryShareFolders(pool, type, id);
+
+        const accessibleFiles: typeof files = [];
+        for (const f of files) {
+            try {
+                await fs.access(f.storage_path);
+                accessibleFiles.push(f);
+            } catch {
+                // Skip missing files on disk rather than permanently failing prezip.
+            }
+        }
+        if (accessibleFiles.length === 0) {
+            await invalidatePrezip(pool, zipsDir, type, id);
+            return;
+        }
 
         await new Promise<void>((resolve, reject) => {
             const output = createWriteStream(tmpPath);
@@ -158,7 +183,7 @@ export async function buildPrezip(
             archive.pipe(output);
 
             const usedNames = new Set<string>();
-            for (const f of files) {
+            for (const f of accessibleFiles) {
                 const isMedia =
                     zipOptions.zipNoMedia &&
                     (f.mime_type?.startsWith('image') ||
@@ -167,7 +192,7 @@ export async function buildPrezip(
                 const shouldStore = !useCompression || isMedia;
                 const desired = sanitizeZipEntryPath(
                     resolveVirtualFilePath(folders, f.folder_id, f.original_name)
-                ) || f.original_name;
+                ) || 'file';
                 const entryName = uniqueZipEntryName(usedNames, desired);
                 archive.file(f.storage_path, { name: entryName, store: shouldStore } as Parameters<ZipArchive['file']>[1]);
             }
@@ -175,21 +200,41 @@ export async function buildPrezip(
         });
 
         const stat = await fs.stat(tmpPath);
-        await fs.rename(tmpPath, zipPath);
-        await pool.query(
-            `UPDATE ${table} SET prezip_status = $1, prezip_manifest = $2, prezip_size = $3 WHERE id = $4`,
-            ['ready', manifest, stat.size, id]
-        );
         if (type === 'share') {
-            // Only flips stale → ready when no newer mutation bumped zip_version while building.
-            await pool
-                .query(`UPDATE shares SET zip_status = 'ready' WHERE id = $1 AND zip_version = $2`, [id, zipVersionAtStart])
-                .catch(() => {});
+            const verCheck = await pool
+                .query('SELECT zip_version, prezip_manifest FROM shares WHERE id = $1', [id])
+                .catch(() => ({ rows: [] as any[] }));
+            if (
+                verCheck.rows.length === 0 ||
+                Number(verCheck.rows[0].zip_version) !== zipVersionAtStart ||
+                verCheck.rows[0].prezip_manifest !== manifest
+            ) {
+                await fs.unlink(tmpPath).catch(() => {});
+                return;
+            }
+        }
+        await fs.rename(tmpPath, zipPath);
+        if (type === 'share') {
+            await pool.query(
+                `UPDATE shares
+                 SET prezip_status = $1, prezip_manifest = $2, prezip_size = $3, zip_status = 'ready'
+                 WHERE id = $4 AND zip_version = $5`,
+                ['ready', manifest, stat.size, id, zipVersionAtStart]
+            );
+        } else {
+            await pool.query(
+                `UPDATE ${table} SET prezip_status = $1, prezip_manifest = $2, prezip_size = $3 WHERE id = $4`,
+                ['ready', manifest, stat.size, id]
+            );
         }
     } catch (e) {
         console.error(`Prezip build failed (${type}/${id}):`, e);
-        await pool.query(`UPDATE ${table} SET prezip_status = $1 WHERE id = $2`, ['failed', id]);
-        await fs.unlink(getZipTempPath(zipsDir, type, id)).catch(() => {});
+        // Only mark failed if no newer build superseded this manifest.
+        await pool.query(
+            `UPDATE ${table} SET prezip_status = $1 WHERE id = $2 AND prezip_manifest = $3`,
+            ['failed', id, manifest]
+        ).catch(() => {});
+        await fs.unlink(tmpPath).catch(() => {});
     } finally {
         prezipQueue.release();
     }
@@ -244,23 +289,39 @@ export async function tryStreamPrezip(
     });
 }
 
-export async function cleanupOrphanedShareZips(pool: Pool, zipsDir: string): Promise<void> {
+const STALE_TMP_MAX_AGE_MS = 60 * 60 * 1000;
+
+export async function cleanupOrphanedShareZips(
+    pool: Pool,
+    zipsDir: string,
+    staleTmpMaxAgeMs = STALE_TMP_MAX_AGE_MS
+): Promise<void> {
     try {
         await fs.mkdir(zipsDir, { recursive: true });
         const entries = await fs.readdir(zipsDir);
         for (const name of entries) {
             if (!name.endsWith('.zip') && !name.endsWith('.zip.tmp')) continue;
-            const base = name.replace(/\.zip\.tmp$/, '').replace(/\.zip$/, '');
+            const fullPath = path.join(zipsDir, name);
+            if (name.endsWith('.zip.tmp')) {
+                // Active builds write to `${type}_${id}.${uniqueToken}.zip.tmp` and unlink their own
+                // temp file on completion; only reap stale leftovers older than the grace window.
+                const st = await fs.stat(fullPath).catch(() => null);
+                if (st && Date.now() - st.mtimeMs > staleTmpMaxAgeMs) {
+                    await fs.unlink(fullPath).catch(() => {});
+                }
+                continue;
+            }
+            const base = name.replace(/\.zip$/, '');
             const match = base.match(/^(share|reverse)_(.+)$/);
             if (!match) {
-                await fs.unlink(path.join(zipsDir, name)).catch(() => {});
+                await fs.unlink(fullPath).catch(() => {});
                 continue;
             }
             const [, type, id] = match as [string, PrezipType, string];
             const table = tableForType(type);
             const exists = await pool.query(`SELECT id FROM ${table} WHERE id = $1`, [id]);
             if (exists.rows.length === 0) {
-                await fs.unlink(path.join(zipsDir, name)).catch(() => {});
+                await fs.unlink(fullPath).catch(() => {});
                 continue;
             }
             const filesRes = await queryFiles(pool, type, id);

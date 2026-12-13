@@ -29,8 +29,18 @@ export const stubPostProcessor: UploadPostProcessor = async () => {
 const CONCURRENCY = 2;
 export const DEFAULT_STALE_SCAN_MS = 5 * 60 * 1000;
 
+export type UploadScanCompleteInfo = {
+    fileId: string;
+    status: Extract<ScanStatus, 'clean' | 'infected' | 'failed'>;
+    shareId: string | null;
+    isRecipient: boolean;
+};
+
+export type UploadScanCompleteHandler = (info: UploadScanCompleteInfo) => void | Promise<void>;
+
 let configuredPool: PostProcessPool | null = null;
 let processor: UploadPostProcessor = stubPostProcessor;
+let scanCompleteHandler: UploadScanCompleteHandler | null = null;
 
 const queued: string[] = [];
 const inFlight = new Set<string>();
@@ -47,24 +57,54 @@ export function setUploadPostProcessor(fn: UploadPostProcessor): void {
     processor = fn;
 }
 
+/** Fired after a file reaches a terminal scan status (clean/infected/failed). */
+export function setUploadScanCompleteHandler(fn: UploadScanCompleteHandler | null): void {
+    scanCompleteHandler = fn;
+}
+
 async function setScanStatus(pool: PostProcessPool, fileId: string, status: ScanStatus): Promise<void> {
     await pool.query(`UPDATE files SET scan_status = $1, scan_updated_at = NOW() WHERE id = $2`, [status, fileId]);
 }
 
 async function processOne(pool: PostProcessPool, fileId: string): Promise<void> {
+    let shareId: string | null = null;
+    let isRecipient = false;
+    let terminal: Extract<ScanStatus, 'clean' | 'infected' | 'failed'> | null = null;
     try {
         await setScanStatus(pool, fileId, 'scanning');
-        const res = await pool.query(`SELECT id, storage_path, mime_type, size FROM files WHERE id = $1`, [fileId]);
-        const row = res.rows[0] as PostProcessFile | undefined;
+        const res = await pool.query(
+            `SELECT id, storage_path, mime_type, size, share_id, uploaded_by_recipient FROM files WHERE id = $1`,
+            [fileId]
+        );
+        const row = res.rows[0] as (PostProcessFile & {
+            share_id?: string | null;
+            uploaded_by_recipient?: boolean | null;
+        }) | undefined;
         if (!row) return; // file deleted meanwhile
+        shareId = row.share_id != null ? String(row.share_id) : null;
+        isRecipient = row.uploaded_by_recipient === true;
         const status = await processor(row);
+        terminal = status;
         await setScanStatus(pool, fileId, status);
+        // Rejected scans must not keep consuming recipient_max_total (disk may already be gone).
+        if (status === 'infected' || status === 'failed') {
+            await pool.query(`UPDATE files SET size = 0 WHERE id = $1`, [fileId]).catch(() => { });
+        }
     } catch (e: any) {
         console.error(`Upload post-process failed for file ${fileId}:`, e?.message || e);
+        terminal = 'failed';
         try {
             await setScanStatus(pool, fileId, 'failed');
+            await pool.query(`UPDATE files SET size = 0 WHERE id = $1`, [fileId]).catch(() => { });
         } catch (inner: any) {
             console.error(`Could not mark file ${fileId} as failed:`, inner?.message || inner);
+        }
+    }
+    if (terminal && scanCompleteHandler) {
+        try {
+            await scanCompleteHandler({ fileId, status: terminal, shareId, isRecipient });
+        } catch (e: any) {
+            console.error(`Upload scan-complete handler failed for file ${fileId}:`, e?.message || e);
         }
     }
 }

@@ -124,7 +124,7 @@ function LazyThumbStrip({
 
 export default function PreviewSpikePptxPage() {
     const [engine, setEngine] = useState<PptxEngineKey>('silurus');
-    const [fixtureId, setFixtureId] = useState<PptxSpikeFixtureId>('emailTriage');
+    const [fixtureId, setFixtureId] = useState<PptxSpikeFixtureId>('withNotes');
     const [isolate, setIsolate] = useState(true);
     const [showThumbs, setShowThumbs] = useState(true);
     const [status, setStatus] = useState('Idle');

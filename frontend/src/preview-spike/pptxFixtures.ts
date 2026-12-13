@@ -5,7 +5,6 @@ export type PptxSpikeFixtureId =
     | 'withNotes'
     | 'withImage'
     | 'largeDeck'
-    | 'emailTriage'
     | 'encryptedCfb'
     | 'corrupt';
 
@@ -170,18 +169,6 @@ export const PPTX_SPIKE_FIXTURES: PptxSpikeFixture[] = [
         description: '50 slides + padding media for size stress',
         fileName: 'large-50.pptx',
         build: () => buildPptx(50),
-    },
-    {
-        id: 'emailTriage',
-        label: 'Email Triage (real)',
-        description:
-            'User-supplied deck: ~38 slides, charts + images (~0.5 MB). PDF export may include hidden slides.',
-        fileName: 'email-triage-pitch.pptx',
-        build: async () => {
-            const res = await fetch('/spike-fixtures/email-triage-pitch.pptx', { cache: 'no-store' });
-            if (!res.ok) throw new Error(`Failed to fetch email-triage fixture (${res.status})`);
-            return res.arrayBuffer();
-        },
     },
     {
         id: 'encryptedCfb',

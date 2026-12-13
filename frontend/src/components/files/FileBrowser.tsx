@@ -274,7 +274,10 @@ export function FileBrowser<T extends FileBrowserItem = FileBrowserItem>({
                 </div>
             )}
 
-            <div className="max-h-[300px] overflow-y-auto" role="list">
+            <div
+                className="max-h-[min(42vh,280px)] overflow-y-auto sm:max-h-[min(48vh,380px)] lg:max-h-[min(55vh,520px)] xl:max-h-[min(60vh,640px)]"
+                role="list"
+            >
                 {creating && (
                     <div className="flex items-center gap-3 border-b border-neutral-800 px-3 py-2 md:px-4">
                         <Folder className="h-4 w-4 shrink-0 text-primary-300" aria-hidden />

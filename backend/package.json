@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "postinstall": "node scripts/dedupe-peculiar.mjs",
-    "test": "bun test src/tests/cspPolicy.test.ts src/tests/uploadPathPolicy.test.ts src/tests/nodemailerSmoke.test.ts src/tests/blockedExtensions.test.ts src/tests/clamScan.test.ts src/tests/uploadValidation.test.ts src/tests/ssoGroups.test.ts src/tests/emailTemplate.test.ts src/tests/shareOwnership.test.ts src/tests/shareCapabilities.test.ts src/tests/zipInvalidation.test.ts src/tests/blindDrop.test.ts src/tests/shareFolders.test.ts src/tests/shareTokens.test.ts src/tests/uploadPostProcess.test.ts src/tests/tusUpload.test.ts src/tests/readableSlug.test.ts src/tests/mediaPolicy.test.ts src/tests/mediaImage.test.ts src/tests/mediaPostProcess.test.ts src/tests/reverseMigration.test.ts src/tests/webhookSecurity.test.ts src/tests/extendTokens.test.ts",
+    "test": "bun test src/tests/cspPolicy.test.ts src/tests/uploadPathPolicy.test.ts src/tests/nodemailerSmoke.test.ts src/tests/blockedExtensions.test.ts src/tests/clamScan.test.ts src/tests/uploadValidation.test.ts src/tests/ssoGroups.test.ts src/tests/emailTemplate.test.ts src/tests/shareOwnership.test.ts src/tests/shareCapabilities.test.ts src/tests/zipInvalidation.test.ts src/tests/blindDrop.test.ts src/tests/shareFolders.test.ts src/tests/shareTokens.test.ts src/tests/uploadPostProcess.test.ts src/tests/tusUpload.test.ts src/tests/readableSlug.test.ts src/tests/mediaPolicy.test.ts src/tests/mediaImage.test.ts src/tests/mediaPostProcess.test.ts src/tests/reverseMigration.test.ts src/tests/webhookSecurity.test.ts src/tests/extendTokens.test.ts src/tests/sharePresets.test.ts src/tests/uploadStatusAccess.test.ts",
     "test:integration": "bun test src/tests/integration.test.ts",
     "test:all": "bun test",
     "generate-env": "node scripts/generate-env.mjs",
@@ -25,6 +25,7 @@
     "archiver": "^8.0.0",
     "axios": "^1.22.0",
     "clamscan": "^2.4.0",
+    "compression": "^1.8.2",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
@@ -56,6 +57,7 @@
   },
   "devDependencies": {
     "@types/archiver": "^8.0.0",
+    "@types/compression": "^1.8.1",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/jsonwebtoken": "^9.0.10",

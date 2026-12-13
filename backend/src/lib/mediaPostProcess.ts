@@ -1,6 +1,6 @@
 import { promises as fs } from 'fs';
 import { stripExifIfNeeded, isStrippableMime } from './exifStrip';
-import { generateThumbnail, getThumbnailPath, isThumbnailableMime } from './thumbnails';
+import { generateThumbnailWithMeta, getThumbnailPath, isThumbnailableFile } from './thumbnails';
 import type { PostProcessFile, PostProcessPool, UploadPostProcessor } from './uploadPostProcess';
 
 export type MediaFileInput = {
@@ -8,20 +8,28 @@ export type MediaFileInput = {
     shareId: string;
     storagePath: string;
     mimeType: string | null;
+    originalName?: string | null;
 };
 
-/** EXIF strip (optional) + thumbnail for one image. Never throws. */
+/** EXIF strip (optional) + thumbnail + persisted aspect dimensions for one image. Never throws. */
 export async function processImageMedia(
     pool: PostProcessPool,
     uploadDir: string,
     file: MediaFileInput,
     opts: { stripExif: boolean; thumbnail?: boolean }
-): Promise<{ stripped: boolean; thumbnail: boolean }> {
+): Promise<{ stripped: boolean; thumbnail: boolean; width?: number; height?: number }> {
     let stripped = false;
-    if (opts.stripExif && isStrippableMime(file.mimeType)) {
+    let width: number | undefined;
+    let height: number | undefined;
+
+    if (opts.stripExif && isStrippableMime(file.mimeType, file.originalName)) {
         try {
-            const res = await stripExifIfNeeded(file.storagePath, file.mimeType);
+            const res = await stripExifIfNeeded(file.storagePath, file.mimeType, file.originalName);
             stripped = res.processed;
+            if (res.width && res.height) {
+                width = res.width;
+                height = res.height;
+            }
             if (stripped) {
                 const st = await fs.stat(file.storagePath).catch(() => null);
                 if (st) await pool.query(`UPDATE files SET size = $1 WHERE id = $2`, [st.size, file.id]).catch(() => { });
@@ -31,10 +39,21 @@ export async function processImageMedia(
         }
     }
     let thumbnail = false;
-    if (opts.thumbnail !== false && isThumbnailableMime(file.mimeType)) {
-        thumbnail = await generateThumbnail(file.storagePath, getThumbnailPath(uploadDir, file.shareId, file.id));
+    if (opts.thumbnail !== false && isThumbnailableFile(file.mimeType, file.originalName)) {
+        const thumbRes = await generateThumbnailWithMeta(file.storagePath, getThumbnailPath(uploadDir, file.shareId, file.id));
+        thumbnail = thumbRes.ok;
+        if (thumbRes.ok && (!width || !height)) {
+            width = thumbRes.width;
+            height = thumbRes.height;
+        }
     }
-    return { stripped, thumbnail };
+    if (width && height) {
+        await pool.query(
+            `UPDATE files SET media_width = $1, media_height = $2 WHERE id = $3`,
+            [width, height, file.id]
+        ).catch(() => { });
+    }
+    return { stripped, thumbnail, width, height };
 }
 
 export type ScanFn = (args: { filePath: string; displayName: string; fileSizeBytes: number; recipient: boolean }) => Promise<void>;
@@ -82,7 +101,13 @@ export function createMediaPostProcessor(deps: MediaProcessorDeps): UploadPostPr
             await processImageMedia(
                 deps.pool,
                 deps.uploadDir,
-                { id: file.id, shareId: row.share_id, storagePath: file.storage_path, mimeType: file.mime_type },
+                {
+                    id: file.id,
+                    shareId: row.share_id,
+                    storagePath: file.storage_path,
+                    mimeType: file.mime_type,
+                    originalName: row.original_name ?? null,
+                },
                 { stripExif: row.strip_exif === true }
             );
         }

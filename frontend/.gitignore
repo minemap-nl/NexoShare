@@ -31,3 +31,8 @@ dist-spike-measure
 # Generated XLSX spike corpus (run scripts/gen-xlsx-spike-fixtures.mjs)
 public/spike-fixtures/
 
+# Playwright outputs
+test-results/
+playwright-report/
+
+

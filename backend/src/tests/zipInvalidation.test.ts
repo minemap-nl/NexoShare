@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import os from 'os';
+import path from 'path';
+import { promises as fs } from 'fs';
 import {
     PREZIP_DEBOUNCE_MS,
     cancelScheduledZipRebuild,
@@ -6,6 +9,7 @@ import {
     markShareZipStale,
     scheduleDebouncedZipRebuild,
 } from '../lib/zipInvalidation';
+import { cleanupOrphanedShareZips, getZipTempPath } from '../lib/sharePrezip';
 
 function fakePool(row: Record<string, unknown> | null) {
     const calls: { sql: string; params: unknown[] }[] = [];
@@ -98,5 +102,30 @@ describe('scheduleDebouncedZipRebuild', () => {
         scheduleDebouncedZipRebuild('boom', () => { throw new Error('x'); }, 10);
         await sleep(40);
         expect(hasScheduledZipRebuild('boom')).toBe(false);
+    });
+});
+
+describe('cleanupOrphanedShareZips', () => {
+    test('preserves active tokenized .zip.tmp files and removes stale (>1h) .zip.tmp files', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexo-prezip-'));
+        try {
+            const freshTmp = getZipTempPath(dir, 'share', 'active1', 'deadbeef');
+            const staleTmp = getZipTempPath(dir, 'share', 'crashed1', 'cafebabe');
+            const orphanZip = path.join(dir, 'share_deleted99.zip');
+            await fs.writeFile(freshTmp, 'in-progress');
+            await fs.writeFile(staleTmp, 'old-crash');
+            await fs.writeFile(orphanZip, 'orphan');
+
+            const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+            await fs.utimes(staleTmp, twoHoursAgo, twoHoursAgo);
+
+            const { pool } = fakePool(null);
+            await cleanupOrphanedShareZips(pool, dir);
+
+            const remaining = await fs.readdir(dir);
+            expect(remaining).toEqual([path.basename(freshTmp)]);
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
     });
 });

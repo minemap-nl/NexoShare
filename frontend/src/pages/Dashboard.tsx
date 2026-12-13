@@ -20,7 +20,6 @@ import { ReverseView } from './ReverseView';
 import { ConfigTabs } from './ConfigTabs';
 import { SetupWizard } from './SetupWizard';
 
-
 export function Dashboard({ user, token, logout }: any) {
     const [view, setView] = useState('upload');
     const [uploadShowsSuccess, setUploadShowsSuccess] = useState(false);

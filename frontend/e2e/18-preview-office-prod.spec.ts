@@ -2,9 +2,8 @@ import { test, expect } from '@playwright/test';
 import { mockAuthenticatedApp } from './helpers';
 import { createPreviewEgressMonitor } from './previewNoEgress';
 import { makeMinimalDocx } from '../src/preview-spike/makeMinimalDocx';
+import { PPTX_SPIKE_FIXTURES } from '../src/preview-spike/pptxFixtures';
 import * as XLSX from 'xlsx';
-import fs from 'fs';
-import path from 'path';
 
 function bookBuf(wb: XLSX.WorkBook): Buffer {
     return Buffer.from(XLSX.write(wb, { bookType: 'xlsx', type: 'buffer' }) as Buffer);
@@ -81,23 +80,22 @@ test.describe('Office production path', () => {
         await expect(page.locator('[data-preview-engine="silurus-docx"]')).toHaveCount(0);
     });
 
-    test('PPTX production: email triage fixture mounts without egress', async ({ page }) => {
+    test('PPTX production: synthetic fixture mounts without egress', async ({ page }) => {
         await mockAuthenticatedApp(page);
-        const fixture = path.resolve('public/spike-fixtures/email-triage-pitch.pptx');
-        test.skip(!fs.existsSync(fixture), 'email-triage fixture missing');
-        const body = fs.readFileSync(fixture);
+        const notesFixture = PPTX_SPIKE_FIXTURES.find((f) => f.id === 'withNotes')!;
+        const body = Buffer.from(await notesFixture.build());
         await mockShare(
             page,
             'pptx-prod',
             'PPTX Prod',
-            'pitch.pptx',
+            'deck.pptx',
             body,
             'application/vnd.openxmlformats-officedocument.presentationml.presentation'
         );
         await page.goto('/s/pptx-prod');
         const monitor = createPreviewEgressMonitor(page);
         monitor.start();
-        await page.getByLabel('Preview pitch.pptx').click();
+        await page.getByLabel('Preview deck.pptx').click();
         await expect(page.getByTestId('pptx-preview-host')).not.toHaveClass(/invisible/, {
             timeout: 90_000,
         });

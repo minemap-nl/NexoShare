@@ -1,4 +1,10 @@
 import JSZip from 'jszip';
+import { readZipEntryStringBounded, ZipInflateLimitError } from './safeZipRead';
+import { PreviewCapError } from './types';
+
+/** Max inflated bytes per worksheet XML and total across workbook when pre-scanning extent. */
+const MAX_XML_ENTRY_BYTES = 20 * 1024 * 1024;
+const MAX_XML_TOTAL_BYTES = 40 * 1024 * 1024;
 
 export type XlsxSheetExtent = {
     maxRows: number;
@@ -38,8 +44,25 @@ export async function estimateXlsxExtent(bytes: ArrayBuffer): Promise<XlsxSheetE
             /^xl\/worksheets\/[^/]+\.xml$/i.test(p)
         );
         if (!sheets.length) return null;
+        if (sheets.length > 200) {
+            throw new PreviewCapError(
+                'This spreadsheet has too many worksheets for preview (max 200). Download the file to open it locally.',
+                MAX_XML_TOTAL_BYTES
+            );
+        }
+        let remaining = MAX_XML_TOTAL_BYTES;
         for (const path of sheets) {
-            const xml = await zip.file(path)!.async('string');
+            if (remaining <= 0) {
+                throw new PreviewCapError(
+                    'This spreadsheet expands beyond safe preview memory limits. Download the file to open it locally.',
+                    MAX_XML_TOTAL_BYTES
+                );
+            }
+            const xml = await readZipEntryStringBounded(
+                zip.file(path)!,
+                Math.min(MAX_XML_ENTRY_BYTES, remaining)
+            );
+            remaining -= xml.length;
             const dim = xml.match(/<dimension[^>]*\bref="([^"]+)"/i);
             if (dim) {
                 const end = dim[1].includes(':') ? dim[1].split(':')[1] : dim[1];
@@ -67,7 +90,14 @@ export async function estimateXlsxExtent(bytes: ArrayBuffer): Promise<XlsxSheetE
         }
         if (maxRows <= 0 && maxCols <= 0) return null;
         return { maxRows, maxCols, maxCells };
-    } catch {
+    } catch (e) {
+        if (e instanceof PreviewCapError) throw e;
+        if (e instanceof ZipInflateLimitError) {
+            throw new PreviewCapError(
+                'This spreadsheet expands beyond safe preview memory limits. Download the file to open it locally.',
+                MAX_XML_TOTAL_BYTES
+            );
+        }
         return null;
     }
 }

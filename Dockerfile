@@ -48,11 +48,12 @@ COPY backend/scripts/dedupe-peculiar.mjs ./scripts/dedupe-peculiar.mjs
 
 # Installeer productie dependencies
 # (sharp: prebuilt musl binaries via @img/sharp-linuxmusl-* optional deps; geen vips-dev nodig)
-RUN bun install --frozen-lockfile --production --ignore-scripts
+# --ignore-scripts voorkomt lifecycle scripts van derden; draai onze eigen dedupe expliciet.
+RUN bun install --frozen-lockfile --production --ignore-scripts \
+  && bun scripts/dedupe-peculiar.mjs
 
 # Kopieer broncode (Bun voert TS direct uit, dus geen build stap nodig)
 COPY backend/src ./src
-COPY backend/scripts ./scripts
 COPY backend/tsconfig.json ./
 
 # Kopieer de gebouwde frontend assets naar de juiste plek relatief aan backend

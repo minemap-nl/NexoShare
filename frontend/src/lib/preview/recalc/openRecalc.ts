@@ -58,8 +58,19 @@ function readonly(
  */
 export async function openRecalcFromBytes(bytes: ArrayBuffer): Promise<RecalcOpenResult> {
     if (bytes.byteLength > RECALC_CAPS.maxBytes) {
-        const ingest = await ingestXlsxForRecalc(bytes);
-        return readonly(ingest, bytes, 'bytes', 0);
+        const emptyIngest: IngestResult = {
+            sheets: [],
+            formulaCount: 0,
+            cellCount: 0,
+            inputRefs: [],
+            hasSpill: false,
+            hasExternal: false,
+            hasMacroVba: false,
+            blockedFunctions: [],
+            bookInput: { sheets: [] },
+            cached: { sheets: [] },
+        };
+        return readonly(emptyIngest, bytes, 'bytes', 0);
     }
 
     const ingest = await ingestXlsxForRecalc(bytes);

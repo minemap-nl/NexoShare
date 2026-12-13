@@ -159,6 +159,12 @@ export async function mountSilurusPptx(
             } catch {
                 /* ignore */
             }
+            try {
+                presentation.destroy();
+            } catch {
+                /* ignore */
+            }
+            opts.container.replaceChildren();
             throw new Error(
                 `Preview stopped: memory reached ${Math.round(heapAfter)} MB (cap ${limits.heapCapMb} MB). Download the file instead.`
             );

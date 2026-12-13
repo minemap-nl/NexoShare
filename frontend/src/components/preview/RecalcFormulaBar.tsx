@@ -82,10 +82,13 @@ export function RecalcFormulaBar({
     const hasList = Boolean(selection?.editable && selection.list && selection.list.length > 0);
     const shownValue = editing ? draft : selection?.displayValue || '';
 
+    // Full list until the user changes the text (typeahead). Opening with "Nee" must show Ja+Nee.
     const filtered = useMemo(() => {
         if (!hasList || !selection?.list) return [];
+        if (!listOpen) return selection.list;
+        const baseline = (selection.displayValue || '').trim().toLowerCase();
         const q = (editing ? draft : selection.displayValue).trim().toLowerCase();
-        if (!q || !listOpen) return selection.list;
+        if (!q || !editing || q === baseline) return selection.list;
         const hits = selection.list.filter((o) => o.toLowerCase().includes(q));
         return hits.length > 0 ? hits : selection.list;
     }, [hasList, selection?.list, selection?.displayValue, draft, editing, listOpen]);
@@ -279,13 +282,15 @@ export function RecalcFormulaBar({
             if (hasList && listOpen && filtered[highlight]) {
                 pick(filtered[highlight], undefined, true);
             } else {
-                commitMove(e.shiftKey ? 'up' : 'down', true);
+                // Enter → one cell up/down (not next editable).
+                commitMove(e.shiftKey ? 'up' : 'down', false);
             }
             return;
         }
         if (e.key === 'Tab') {
             e.preventDefault();
-            commitMove(e.shiftKey ? 'left' : 'right', true);
+            // Tab → one cell left/right (same as sheet; do not skip to next input).
+            commitMove(e.shiftKey ? 'left' : 'right', false);
             return;
         }
         if (!editing) onStartEdit('edit');

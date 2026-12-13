@@ -59,6 +59,7 @@ const ExcelPreview: React.FC<ExcelPreviewProps> = ({
     onDownload,
 }) => {
     const { config } = useAppConfig();
+    const disableSilurus = config?.disableSilurusPreview === true;
     const hostRef = useRef<HTMLDivElement>(null);
     const destroyRef = useRef<(() => void) | null>(null);
     const [loading, setLoading] = useState(true);
@@ -104,8 +105,8 @@ const ExcelPreview: React.FC<ExcelPreviewProps> = ({
     };
 
     useEffect(() => {
-        if (wantSilurus) prefetchSilurusXlsx('intent');
-    }, [wantSilurus]);
+        if (wantSilurus && !disableSilurus) prefetchSilurusXlsx('intent');
+    }, [wantSilurus, disableSilurus]);
 
     useEffect(() => {
         if (!loading) return;
@@ -148,7 +149,7 @@ const ExcelPreview: React.FC<ExcelPreviewProps> = ({
                     const killed = gateOfficePreview({
                         fileName: hint || 'book.xlsx',
                         kind: 'excel',
-                        config,
+                        config: { disableSilurusPreview: disableSilurus },
                     });
                     if (!killed.ok) {
                         setError(killed.message);
@@ -173,7 +174,7 @@ const ExcelPreview: React.FC<ExcelPreviewProps> = ({
                         fileName: hint || 'book.xlsx',
                         kind: 'excel',
                         bytes,
-                        config,
+                        config: { disableSilurusPreview: disableSilurus },
                     });
                     if (!gated.ok) {
                         setError(gated.message);
@@ -271,6 +272,7 @@ const ExcelPreview: React.FC<ExcelPreviewProps> = ({
                                         const next = await mountSilurusXlsx({
                                             container: hostRef.current,
                                             bytes: nextBytes,
+                                            signal: ac.signal,
                                             heapCapMb: limits.heapCapMb,
                                             maxRows: limits.maxRows,
                                             maxCells: limits.maxCells,
@@ -278,6 +280,10 @@ const ExcelPreview: React.FC<ExcelPreviewProps> = ({
                                             onSelectionStateChange,
                                             preserveExisting: true,
                                         });
+                                        if (ac.signal.aborted) {
+                                            next.destroy();
+                                            return null;
+                                        }
                                         silurusControlsRef.current = next;
                                         destroyRef.current = next.destroy;
                                         prevDestroy?.();
@@ -375,7 +381,7 @@ const ExcelPreview: React.FC<ExcelPreviewProps> = ({
             destroyRef.current?.();
             destroyRef.current = null;
         };
-    }, [file, knownSizeBytes, wantSilurus, hint, config, recalcSpike]);
+    }, [file, knownSizeBytes, wantSilurus, hint, disableSilurus, recalcSpike]);
 
     useEffect(() => {
         if (!recalcSpike || recalcBanner?.kind !== 'edit') return;

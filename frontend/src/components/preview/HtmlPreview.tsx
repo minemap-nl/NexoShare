@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Loader2, ShieldCheck, Code2, Eye, FileX } from 'lucide-react';
 import { buildSandboxedHtmlDoc } from '../../lib/safeHtmlPreview';
+import { fetchPreviewBytes } from '../../lib/preview/fetchPreviewBytes';
 
 interface HtmlPreviewProps {
     file: File | Blob | string;
@@ -14,7 +15,9 @@ function getSharePayloadArgs(url: string): { url: string; body: string } | null 
         const u = new URL(url, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
         const m = u.pathname.match(/\/(?:api\/)?shares\/([^/]+)\/files\/([^/]+)/);
         if (!m) return null;
-        const [, shareId, fileId] = m;
+        const [, rawShareId, rawFileId] = m;
+        const shareId = decodeURIComponent(rawShareId);
+        const fileId = decodeURIComponent(rawFileId);
         const hasApi = u.pathname.includes('/api/');
         return {
             url: hasApi ? `${u.origin}/api/ui/payload` : `${u.origin}/ui/payload`,
@@ -67,9 +70,11 @@ const HtmlPreview: React.FC<HtmlPreviewProps> = ({ file }) => {
                         }
                         text = decodeBase64Utf8(json.d);
                     } else {
-                        const res = await fetch(file, { credentials: 'include' });
-                        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                        text = await res.text();
+                        const bytes = await fetchPreviewBytes({
+                            source: file,
+                            maxBytes: MAX_HTML_PREVIEW_BYTES,
+                        });
+                        text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
                     }
                 } else {
                     if (file.size > MAX_HTML_PREVIEW_BYTES) {

@@ -112,4 +112,35 @@ describe('patchOoxmlCachedValues', () => {
         expect(xml).toMatch(/<row r="4">[\s\S]*r="B4"[\s\S]*r="A4"[\s\S]*<\/row>/);
         expect(xml).toContain('<v>Ja</v>');
     });
+
+    it('preserves literal $& and $$ patterns without corrupting XML', async () => {
+        const zip = new JSZip();
+        zip.file(
+            'xl/worksheets/sheet1.xml',
+            `<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><v>old</v></c></row></sheetData></worksheet>`
+        );
+        const bytes = await zip.generateAsync({ type: 'arraybuffer' });
+        const next = await patchOoxmlCachedValues(bytes, [
+            { sheetPath: 'xl/worksheets/sheet1.xml', ref: 'A1', t: 'str', v: 'Price $& $$100' },
+        ]);
+        const xml = await (await JSZip.loadAsync(next)).file('xl/worksheets/sheet1.xml')!.async('string');
+        expect(xml).toContain('<v>Price $&amp; $$100</v>');
+        expect(xml).not.toContain('<v>old</v>');
+    });
+
+    it('handles self-closing <row .../> and self-closing <v/> without corrupting neighbor rows', async () => {
+        const zip = new JSZip();
+        zip.file(
+            'xl/worksheets/sheet1.xml',
+            `<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="5" ht="15"/><row r="6"><c r="A6"><v/></c></row></sheetData></worksheet>`
+        );
+        const bytes = await zip.generateAsync({ type: 'arraybuffer' });
+        const next = await patchOoxmlCachedValues(bytes, [
+            { sheetPath: 'xl/worksheets/sheet1.xml', ref: 'B5', t: 'n', v: '42' },
+            { sheetPath: 'xl/worksheets/sheet1.xml', ref: 'A6', t: 'n', v: '99' },
+        ]);
+        const xml = await (await JSZip.loadAsync(next)).file('xl/worksheets/sheet1.xml')!.async('string');
+        expect(xml).toContain('<row r="5" ht="15"><c r="B5" t="n"><v>42</v></c></row>');
+        expect(xml).toContain('<row r="6"><c t="n" r="A6"><v>99</v></c></row>');
+    });
 });

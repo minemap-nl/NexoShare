@@ -17,9 +17,46 @@ describe('isBlockedWebhookIp', () => {
         expect(isBlockedWebhookIp('localhost')).toBe(true);
     });
 
-    test('allows public addresses', () => {
+    test('blocks CGNAT / shared address space 100.64.0.0/10', () => {
+        expect(isBlockedWebhookIp('100.64.0.1')).toBe(true);
+        expect(isBlockedWebhookIp('100.100.100.200')).toBe(true);
+        expect(isBlockedWebhookIp('100.127.255.255')).toBe(true);
+        // Just outside the CGNAT range must remain allowed.
+        expect(isBlockedWebhookIp('100.63.255.255')).toBe(false);
+        expect(isBlockedWebhookIp('100.128.0.1')).toBe(false);
+    });
+
+    test('blocks 0.0.0.0/8 and 198.18.0.0/15', () => {
+        expect(isBlockedWebhookIp('0.0.0.0')).toBe(true);
+        expect(isBlockedWebhookIp('0.0.0.1')).toBe(true);
+        expect(isBlockedWebhookIp('0.255.255.255')).toBe(true);
+        expect(isBlockedWebhookIp('198.18.0.1')).toBe(true);
+        expect(isBlockedWebhookIp('198.19.255.255')).toBe(true);
+        expect(isBlockedWebhookIp('198.20.0.1')).toBe(false);
+    });
+
+    test('blocks multicast, reserved, link-local fe80::/10, and expanded IPv4-mapped IPv6', () => {
+        expect(isBlockedWebhookIp('224.0.0.1')).toBe(true);
+        expect(isBlockedWebhookIp('240.0.0.1')).toBe(true);
+        expect(isBlockedWebhookIp('255.255.255.255')).toBe(true);
+        expect(isBlockedWebhookIp('fe80::1')).toBe(true);
+        expect(isBlockedWebhookIp('fe80::1%eth0')).toBe(true);
+        expect(isBlockedWebhookIp('febf::1')).toBe(true);
+        expect(isBlockedWebhookIp('ff02::1')).toBe(true);
+        expect(isBlockedWebhookIp('0:0:0:0:0:ffff:127.0.0.1')).toBe(true);
+        expect(isBlockedWebhookIp('::127.0.0.1')).toBe(true);
+        expect(isBlockedWebhookIp('::7f00:1')).toBe(true);
+        expect(isBlockedWebhookIp('::a9fe:a9fe')).toBe(true);
+        expect(isBlockedWebhookIp('64:ff9b::7f00:1')).toBe(true);
+        expect(isBlockedWebhookIp('::ffff:0:127.0.0.1')).toBe(true);
+        expect(isBlockedWebhookIp('0:0:0:0:0:0:0:1')).toBe(true);
+    });
+
+    test('allows public addresses and legitimate fc/fd-prefixed DNS hostnames', () => {
         expect(isBlockedWebhookIp('8.8.8.8')).toBe(false);
         expect(isBlockedWebhookIp('1.1.1.1')).toBe(false);
+        expect(isBlockedWebhookIp('fc-hooks.example.com')).toBe(false);
+        expect(isBlockedWebhookIp('fd.company.com')).toBe(false);
     });
 });
 

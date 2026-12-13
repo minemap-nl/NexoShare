@@ -7,25 +7,20 @@ import { PPTX_LARGE_DECK_CRITERIA } from '../src/lib/preview/powerpointLimits';
  * PPTX spike measurements — production path stays closed.
  * Requires Vite with VITE_PREVIEW_SPIKE (dev default) or spike build.
  */
-test.describe('PPTX spike bench + real deck', () => {
+test.describe('PPTX spike bench', () => {
     test.describe.configure({ timeout: 180_000 });
 
-    test('email triage real PPTX mounts on Silurus', async ({ page }) => {
-        const fixture = path.resolve('public/spike-fixtures/email-triage-pitch.pptx');
-        expect(fs.existsSync(fixture), 'email-triage fixture must exist').toBe(true);
-
+    test('notes PPTX fixture mounts on Silurus', async ({ page }) => {
         await page.goto('/dev/preview-spike-pptx');
         await expect(page.getByRole('heading', { name: /PPTX preview spike/i })).toBeVisible({
             timeout: 30_000,
         });
-        await page.getByLabel(/Email Triage/i).check();
+        await page.getByLabel(/Notes/i).check();
         await page.getByRole('button', { name: /Run mount/i }).click();
         await expect(page.getByTestId('spike-pptx-status')).toContainText(/OK in/i, {
             timeout: 120_000,
         });
         await expect(page.locator('[data-preview-engine="silurus-pptx"]')).toBeAttached();
-        const status = await page.getByTestId('spike-pptx-status').innerText();
-        expect(status).toMatch(/slides=3[0-9]/);
     });
 
     test('largeDeck meets first-slide / no-crash criteria (Chromium heap when available)', async ({

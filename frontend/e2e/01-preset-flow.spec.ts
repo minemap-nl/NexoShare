@@ -7,22 +7,21 @@ test.describe('Preset upload flow', () => {
         await page.goto('/');
         await waitForUploadSurface(page);
 
-        await expect(page.getByRole('radio', { name: 'Snel delen' })).toBeVisible();
-        await expect(page.getByRole('radio', { name: 'Zakelijk' })).toBeVisible();
-        await expect(page.getByRole('radio', { name: 'Levende map' })).toBeVisible();
-        await expect(page.getByRole('radio', { name: 'Bestanden opvragen' })).toBeVisible();
+        await expect(page.getByRole('radio', { name: 'Quick share' })).toBeVisible();
+        await expect(page.getByRole('radio', { name: 'Business' })).toBeVisible();
+        await expect(page.getByRole('radio', { name: 'File request' })).toBeVisible();
+        await expect(page.getByRole('radio', { name: 'Live folder' })).toHaveCount(0);
 
-        await page.getByRole('radio', { name: 'Zakelijk' }).click();
-        await expect(page.getByText(/Verloopt over 7/i)).toBeVisible();
+        await page.getByRole('radio', { name: 'Business' }).click();
+        await expect(page.getByText(/Expires in 7/i)).toBeVisible();
 
-        await page.getByRole('radio', { name: 'Bestanden opvragen' }).click();
-        await expect(page.getByRole('heading', { name: 'Bestanden opvragen' })).toBeVisible();
-        await page.getByRole('button', { name: 'Link klaarzetten' }).click();
-        await expect(page.getByText('Samenwerken & weergave')).toBeVisible();
-        await expect(page.getByText('Privacy & meldingen')).toBeVisible();
-        const recipientUpload = page.locator('label').filter({ hasText: /Ontvangers mogen uploaden/i });
+        await page.getByRole('radio', { name: 'File request' }).click();
+        await expect(page.getByRole('heading', { name: 'File request' })).toBeVisible();
+        await page.getByRole('button', { name: 'Set up link' }).click();
+        await expect(page.getByText('Collaboration & display')).toBeVisible();
+        await expect(page.getByText('Privacy & notifications')).toBeVisible();
+        const recipientUpload = page.locator('label').filter({ hasText: /Recipients can upload/i });
         await expect(recipientUpload).toBeVisible();
         await expect(recipientUpload.locator('input[type="checkbox"]')).toBeChecked();
     });
 });
-

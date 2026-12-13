@@ -15,6 +15,11 @@ export type ShareTokenPayload = {
     shareId: string;
     scope: ShareTokenScope;
     fileIds?: string[];
+    /**
+     * Unique id for this token instance. Auto-set for upload-scoped tokens so
+     * TUS sessions and scan-status polls bind to one guest, not the whole share.
+     */
+    jti?: string;
     /** Expiry, unix seconds. */
     exp: number;
 };
@@ -23,6 +28,8 @@ export type IssueShareTokenInput = {
     shareId: string;
     scope: ShareTokenScope;
     fileIds?: string[];
+    /** Optional; upload tokens always get a jti (generated when omitted). */
+    jti?: string;
     ttlSec: number;
 };
 
@@ -59,6 +66,13 @@ export function issueShareToken(input: IssueShareTokenInput, secret?: string): s
         exp: Math.floor(Date.now() / 1000) + Math.floor(input.ttlSec),
     };
     if (input.fileIds && input.fileIds.length > 0) payload.fileIds = input.fileIds.map(String);
+    if (input.scope === 'upload') {
+        const jti = input.jti?.trim() || crypto.randomBytes(16).toString('hex');
+        if (!jti || jti.length > 64) throw new Error('jti must be 1–64 characters');
+        payload.jti = jti;
+    } else if (input.jti?.trim()) {
+        payload.jti = input.jti.trim().slice(0, 64);
+    }
 
     const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
     return `${TOKEN_PREFIX}.${body}.${sign(body, resolveSecret(secret))}`;
@@ -94,6 +108,11 @@ export function verifyShareToken(token: string | null | undefined, secret?: stri
     if (payload.fileIds !== undefined) {
         if (!Array.isArray(payload.fileIds) || !payload.fileIds.every((x: unknown) => typeof x === 'string')) return null;
     }
+    if (payload.jti !== undefined) {
+        if (typeof payload.jti !== 'string' || !payload.jti || payload.jti.length > 64) return null;
+    }
+    // Upload tokens minted before jti existed are rejected so status/TUS cannot fall back to share-wide access.
+    if (payload.scope === 'upload' && !payload.jti) return null;
     return payload as ShareTokenPayload;
 }
 

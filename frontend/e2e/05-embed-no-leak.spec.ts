@@ -45,7 +45,7 @@ test.describe('Embed upload without file leak', () => {
         );
 
         await page.goto('/embed/embed-demo');
-        await expect(page.getByText(/Embed drop|Upload|Select Files|bestanden/i).first()).toBeVisible({
+        await expect(page.getByText(/Embed drop|Upload|Select Files/i).first()).toBeVisible({
             timeout: 20_000,
         });
         await expect(page.getByText('secret-owner-file.pdf')).toHaveCount(0);

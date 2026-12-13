@@ -15,6 +15,7 @@ import { PreviewError, PreviewLoading } from './PreviewStatus';
 
 interface WordPreviewProps {
     file: File | Blob | string;
+    fileName?: string;
     knownSizeBytes?: number;
     onDownload?: () => void;
 }
@@ -23,8 +24,9 @@ interface WordPreviewProps {
  * Production Word preview: Silurus DocxScrollViewer + fitWidth.
  * docx-preview is never imported here.
  */
-const WordPreview: React.FC<WordPreviewProps> = ({ file, knownSizeBytes, onDownload }) => {
+const WordPreview: React.FC<WordPreviewProps> = ({ file, fileName, knownSizeBytes, onDownload }) => {
     const { config } = useAppConfig();
+    const disableSilurus = config?.disableSilurusPreview === true;
     const hostRef = useRef<HTMLDivElement>(null);
     const destroyRef = useRef<(() => void) | null>(null);
     const [loading, setLoading] = useState(true);
@@ -35,8 +37,8 @@ const WordPreview: React.FC<WordPreviewProps> = ({ file, knownSizeBytes, onDownl
     const [ready, setReady] = useState(false);
 
     useEffect(() => {
-        prefetchSilurusDocx('intent');
-    }, []);
+        if (!disableSilurus) prefetchSilurusDocx('intent');
+    }, [disableSilurus]);
 
     useEffect(() => {
         if (!loading) return;
@@ -61,7 +63,7 @@ const WordPreview: React.FC<WordPreviewProps> = ({ file, knownSizeBytes, onDownl
             hostRef.current?.replaceChildren();
 
             try {
-                const nameHint = typeof file === 'string' ? file : (file as File).name || '';
+                const nameHint = fileName || (typeof file === 'string' ? file : (file as File).name || '');
                 const ext = fileExtension(nameHint);
                 if (ext === 'doc') {
                     setLegacy(true);
@@ -71,7 +73,7 @@ const WordPreview: React.FC<WordPreviewProps> = ({ file, knownSizeBytes, onDownl
                 const killed = gateOfficePreview({
                     fileName: nameHint || 'document.docx',
                     kind: 'word',
-                    config,
+                    config: { disableSilurusPreview: disableSilurus },
                 });
                 if (!killed.ok) {
                     setError(killed.message);
@@ -94,7 +96,7 @@ const WordPreview: React.FC<WordPreviewProps> = ({ file, knownSizeBytes, onDownl
                     fileName: nameHint || 'document.docx',
                     kind: 'word',
                     bytes,
-                    config,
+                    config: { disableSilurusPreview: disableSilurus },
                 });
                 if (!gated.ok) {
                     setError(gated.message);
@@ -133,7 +135,7 @@ const WordPreview: React.FC<WordPreviewProps> = ({ file, knownSizeBytes, onDownl
             destroyRef.current?.();
             destroyRef.current = null;
         };
-    }, [file, knownSizeBytes, config]);
+    }, [file, fileName, knownSizeBytes, disableSilurus]);
 
     if (legacy) {
         return <PreviewError message={LEGACY_DOC_MESSAGE} onDownload={onDownload} />;

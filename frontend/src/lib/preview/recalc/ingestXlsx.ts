@@ -2,6 +2,10 @@ import JSZip from 'jszip';
 import { normalizeExcelFormula } from './normalizeFormula';
 import { formulaXmlLooksLikeSpill, findBlockedFunctions } from './blocked';
 import { cellRef, lettersToColIndex, parseCellRef } from './colRef';
+import { readZipEntryStringBounded } from '../safeZipRead';
+
+const RECALC_MAX_XML_ENTRY_BYTES = 16 * 1024 * 1024;
+const RECALC_MAX_XML_TOTAL_BYTES = 32 * 1024 * 1024;
 
 export type IngestedCellValue =
     | number
@@ -95,11 +99,11 @@ async function resolveWorkbookSheets(
     const wbFile = zip.file('xl/workbook.xml');
     if (!wbFile) return fallback();
 
-    const wbXml = await wbFile.async('string');
+    const wbXml = await readZipEntryStringBounded(wbFile, RECALC_MAX_XML_ENTRY_BYTES);
     const relsFile = zip.file('xl/_rels/workbook.xml.rels');
     const ridToPath = new Map<string, string>();
     if (relsFile) {
-        const relsXml = await relsFile.async('string');
+        const relsXml = await readZipEntryStringBounded(relsFile, RECALC_MAX_XML_ENTRY_BYTES);
         const relRe = /<Relationship\b[^>]*>/gi;
         let rm: RegExpExecArray | null;
         while ((rm = relRe.exec(relsXml))) {
@@ -205,12 +209,16 @@ function parseValidations(sheetXml: string): SheetValidation[] {
 export async function ingestXlsxForRecalc(bytes: ArrayBuffer): Promise<IngestResult> {
     const zip = await JSZip.loadAsync(bytes);
     const hasMacroVba = Boolean(zip.file('xl/vbaProject.bin'));
+    const wbEntry = zip.file('xl/workbook.xml');
+    const wbText = wbEntry ? await readZipEntryStringBounded(wbEntry, RECALC_MAX_XML_ENTRY_BYTES) : '';
     const hasExternal =
         Object.keys(zip.files).some((p) => /^xl\/externalLinks\//i.test(p)) ||
-        Boolean(zip.file('xl/workbook.xml') && /externalReference/i.test(await zip.file('xl/workbook.xml')!.async('string')));
+        /externalReference/i.test(wbText);
 
     const sharedXml = zip.file('xl/sharedStrings.xml');
-    const shared = sharedXml ? parseSharedStrings(await sharedXml.async('string')) : [];
+    const shared = sharedXml
+        ? parseSharedStrings(await readZipEntryStringBounded(sharedXml, RECALC_MAX_XML_ENTRY_BYTES))
+        : [];
 
     const order = await resolveWorkbookSheets(zip);
 
@@ -219,11 +227,16 @@ export async function ingestXlsxForRecalc(bytes: ArrayBuffer): Promise<IngestRes
     let cellCount = 0;
     let hasSpill = false;
     const allFormulas: string[] = [];
+    let remainingXmlBudget = RECALC_MAX_XML_TOTAL_BYTES;
 
     for (const { path, name } of order) {
         const file = zip.file(path);
         if (!file) continue;
-        const xml = await file.async('string');
+        const xml = await readZipEntryStringBounded(
+            file,
+            Math.min(RECALC_MAX_XML_ENTRY_BYTES, Math.max(1, remainingXmlBudget))
+        );
+        remainingXmlBudget -= xml.length;
         const cells: Record<string, IngestedCell> = Object.create(null);
         // Self-closing `<c …/>` must not use `>`-open matching: `[^>]*` would eat the `/`
         // and then pair with a later `</c>`, swallowing following cells (e.g. A7 after D6/>).

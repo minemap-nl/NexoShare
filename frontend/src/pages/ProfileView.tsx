@@ -9,7 +9,7 @@ import {
     XCircle, FileQuestion, CloudUpload, Eye,
     Copy, Plus, AlertCircle, ArrowRight, ChevronDown, Edit,
     Mail, Type, HardDrive, Calendar, MessageSquare, Globe,
-    Sparkles, FileArchive, Contact, Lock as LockIcon
+    Sparkles, FileArchive, Contact, Lock as LockIcon, SlidersHorizontal
 } from 'lucide-react';
 import axios from 'axios';
 import DOMPurify from 'dompurify';
@@ -50,6 +50,8 @@ import { ModalPortal } from '../components/ui/ModalPortal';
 import { CopyButton } from '../components/ui/CopyButton';
 import { Checkbox } from '../components/ui/Checkbox';
 import { ExtensionSelector } from '../components/ui/ExtensionSelector';
+import { PresetsManager } from '../components/settings/PresetsManager';
+import { getShareDefaultsFromConfig, type SharePresetConfig } from '../lib/sharePresets';
 
 /** Demo: grey + inert only for General (form fields). Other tabs hide actions and stay visually normal. */
 function DemoProfileGeneralLock({ locked, children }: { locked: boolean; children: React.ReactNode }) {
@@ -123,6 +125,57 @@ export function ProfileView({ user, config, forcedSetup = false, onComplete }: {
 
     const { notify, confirm, isConfirming, isPreviewing } = useUI();
     const isDemo = !!config?.demoMode;
+    const canManageUserPresets = config?.featurePresets !== false && config?.allowUserPresets === true;
+    const [userPresets, setUserPresets] = useState<SharePresetConfig[]>([]);
+    const [loadingPresets, setLoadingPresets] = useState(false);
+    const [savingPresets, setSavingPresets] = useState(false);
+
+    useEffect(() => {
+        if (!canManageUserPresets) {
+            setUserPresets([]);
+            return;
+        }
+        let cancelled = false;
+        setLoadingPresets(true);
+        fetch(`${API_URL}/users/me/presets`, { credentials: 'include' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+                if (!cancelled && data && Array.isArray(data.presets)) {
+                    setUserPresets(data.presets.map((p: SharePresetConfig) => ({ ...p, scope: 'user' as const })));
+                }
+            })
+            .catch(() => {})
+            .finally(() => {
+                if (!cancelled) setLoadingPresets(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [canManageUserPresets]);
+
+    const saveUserPresets = async () => {
+        if (isDemo || !canManageUserPresets) return;
+        setSavingPresets(true);
+        try {
+            const res = await fetch(`${API_URL}/users/me/presets`, {
+                method: 'PUT',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ presets: userPresets }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) {
+                if (Array.isArray(data.presets)) setUserPresets(data.presets);
+                notify('Personal presets saved', 'success');
+            } else {
+                notify(data.error || 'Failed to save presets', 'error');
+            }
+        } catch {
+            notify('Failed to save presets', 'error');
+        } finally {
+            setSavingPresets(false);
+        }
+    };
 
     // Esc keys
     useEscapeKey(() => { setShow2FASetup(false); setTwoFactorSecret(''); setTwoFactorQR(''); }, show2FASetup && !isConfirming && !isPreviewing);
@@ -469,6 +522,47 @@ export function ProfileView({ user, config, forcedSetup = false, onComplete }: {
                                 )}
                             </div>
                             <button type="button" onClick={save} disabled={isDemo} className="bg-gradient-brand hover:brightness-90 text-white px-6 py-3 rounded-lg font-bold mt-4 transition btn-press w-full disabled:opacity-40 disabled:pointer-events-none">Save</button>
+
+                            {canManageUserPresets && (
+                                <div className="pt-6 border-t border-neutral-800 mt-6 space-y-4">
+                                    <div>
+                                        <h3 className="text-white font-bold flex items-center gap-2">
+                                            <SlidersHorizontal className="w-4 h-4 text-neutral-400" />
+                                            My Share Presets
+                                        </h3>
+                                        <p className="text-xs text-neutral-500 mt-1">
+                                            Create personal quick-select presets for normal shares and file requests. Admin-locked settings still apply automatically.
+                                        </p>
+                                    </div>
+                                    {loadingPresets ? (
+                                        <div className="flex items-center gap-2 text-xs text-neutral-400 py-3">
+                                            <Loader2 className="w-4 h-4 animate-spin" />
+                                            Loading personal presets…
+                                        </div>
+                                    ) : (
+                                        <>
+                                            <PresetsManager
+                                                scope="user"
+                                                presets={userPresets}
+                                                globalLockedFields={getShareDefaultsFromConfig(config).lockedFields}
+                                                allowNeverExpire={config?.allowNeverExpire !== false}
+                                                featureReverseEnabled={config?.featureReverseEmbed !== false}
+                                                onChange={setUserPresets}
+                                                disabled={isDemo}
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={saveUserPresets}
+                                                disabled={isDemo || savingPresets}
+                                                className="bg-gradient-brand hover:brightness-90 text-white px-5 py-2.5 rounded-lg font-bold text-sm transition btn-press disabled:opacity-40 disabled:pointer-events-none inline-flex items-center gap-2"
+                                            >
+                                                {savingPresets && <Loader2 className="w-4 h-4 animate-spin" />}
+                                                Save presets
+                                            </button>
+                                        </>
+                                    )}
+                                </div>
+                            )}
                         </div>
                         </DemoProfileGeneralLock>
                     )}

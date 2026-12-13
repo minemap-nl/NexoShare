@@ -186,6 +186,8 @@ export class RecalcController {
                     );
                     if (this.destroyed) return;
                     if ('error' in result) {
+                        this.opened = { ...this.opened, mode: 'readonly', session: null };
+                        this.pending = null;
                         this.cb.onBanner({
                             kind: 'readonly',
                             message: result.error,

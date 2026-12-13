@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { utils, type WorkBook } from 'xlsx';
 import { SHEETJS_ROW_LIMIT } from '../../lib/preview/engines/excelSilurus';
 
@@ -14,16 +14,50 @@ export function SheetJsExcelTable({ workbook, rowLimit = SHEETJS_ROW_LIMIT }: Pr
     const names = workbook.SheetNames;
     const [active, setActive] = useState(names[0] || '');
 
-    const { rows, truncated } = useMemo(() => {
+    useEffect(() => {
+        if (!names.includes(active)) {
+            setActive(names[0] || '');
+        }
+    }, [names, active]);
+
+const SHEETJS_COL_LIMIT = 256;
+
+    const { rows, truncated, colsTruncated } = useMemo(() => {
         const ws = workbook.Sheets[active];
-        if (!ws) return { rows: [] as unknown[][], truncated: false };
+        if (!ws) return { rows: [] as unknown[][], truncated: false, colsTruncated: false };
+        let rangeOpt: string | undefined;
+        let truncatedByRange = false;
+        let truncatedCols = false;
+        if (ws['!ref']) {
+            try {
+                const decoded = utils.decode_range(ws['!ref']);
+                if (decoded.e.r - decoded.s.r + 1 > rowLimit) {
+                    decoded.e.r = decoded.s.r + rowLimit - 1;
+                    truncatedByRange = true;
+                }
+                if (decoded.e.c - decoded.s.c + 1 > SHEETJS_COL_LIMIT) {
+                    decoded.e.c = decoded.s.c + SHEETJS_COL_LIMIT - 1;
+                    truncatedCols = true;
+                }
+                if (truncatedByRange || truncatedCols) {
+                    rangeOpt = utils.encode_range(decoded);
+                }
+            } catch {
+                /* fall back to full range + slice */
+            }
+        }
         const all = utils.sheet_to_json(ws, {
             header: 1,
             defval: '',
             raw: false,
+            ...(rangeOpt ? { range: rangeOpt } : {}),
         }) as unknown[][];
-        if (all.length <= rowLimit) return { rows: all, truncated: false };
-        return { rows: all.slice(0, rowLimit), truncated: true };
+        const slicedRows = all.slice(0, rowLimit).map((r) =>
+            Array.isArray(r) && r.length > SHEETJS_COL_LIMIT ? r.slice(0, SHEETJS_COL_LIMIT) : r
+        );
+        const rowsCut = truncatedByRange || all.length > rowLimit;
+        const colsCut = truncatedCols || all.some((r) => Array.isArray(r) && r.length > SHEETJS_COL_LIMIT);
+        return { rows: slicedRows, truncated: rowsCut, colsTruncated: colsCut };
     }, [workbook, active, rowLimit]);
 
     if (!names.length) {
@@ -54,12 +88,16 @@ export function SheetJsExcelTable({ workbook, rowLimit = SHEETJS_ROW_LIMIT }: Pr
                     </button>
                 ))}
             </div>
-            {truncated && (
+            {(truncated || colsTruncated) && (
                 <p
                     className="shrink-0 border-b border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950"
                     role="status"
                 >
-                    Showing the first {rowLimit.toLocaleString()} rows. Download the file to see the rest.
+                    {truncated && colsTruncated
+                        ? `Showing the first ${rowLimit.toLocaleString()} rows and ${SHEETJS_COL_LIMIT} columns. Download the file to see the rest.`
+                        : truncated
+                          ? `Showing the first ${rowLimit.toLocaleString()} rows. Download the file to see the rest.`
+                          : `Showing the first ${SHEETJS_COL_LIMIT} columns. Download the file to see the rest.`}
                 </p>
             )}
             <div className="min-h-0 flex-1 overflow-auto p-2 custom-scrollbar">

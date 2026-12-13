@@ -13,6 +13,7 @@ import {
     type MoveDir,
     type RecalcEditMode,
 } from '../../lib/preview/recalc/navigateEditable';
+import { ensureCellFullyVisible } from '../../lib/preview/recalc/viewerState';
 import type { RecalcSelectionInfo } from './RecalcFormulaBar';
 import type { SilurusXlsxControls } from '../../lib/preview/engines/excelSilurus';
 
@@ -160,10 +161,17 @@ export function useExcelRecalcUi(
         (sheet: string, ref: string) => {
             const info = buildInfo(sheet, ref);
             adoptSelection(info, { focus: false });
+            const viewer = getControls()?.viewer;
             try {
-                getControls()?.viewer.setSelection(ref);
+                viewer?.setSelection(ref);
             } catch {
                 /* ignore */
+            }
+            // Keep the active cell fully in view (not clipped at the frame edge).
+            if (viewer) {
+                void ensureCellFullyVisible(viewer, ref).catch(() => {
+                    /* ignore */
+                });
             }
         },
         [adoptSelection, buildInfo, getControls]
@@ -311,7 +319,7 @@ export function useExcelRecalcUi(
             if (!ok) return false;
             const ctrl = getCtrl();
             if (!ctrl) return true;
-            // Arrows: one adjacent cell. Tab/Enter: next editable (protected-sheet style).
+            // Default: one adjacent cell. Tab may pass editableOnly (next input).
             const next = opts?.editableOnly
                 ? nextEditableRef(sel.ref, dir, (r) => ctrl.isEditable(sel.sheet, r)) ??
                   stepRef(sel.ref, dir)
@@ -329,7 +337,13 @@ export function useExcelRecalcUi(
             const sel = selectionRef.current;
             if (!ctrl || ctrl.mode !== 'edit') return;
             const t = e.target as HTMLElement | null;
-            if (t?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+            if (
+                t?.closest?.(
+                    'input, textarea, select, [contenteditable="true"], button, a, [role="button"], [role="option"], [role="listbox"]'
+                )
+            ) {
+                return;
+            }
             if (e.ctrlKey || e.metaKey || e.altKey) return;
 
             if (e.key === 'Escape') {
@@ -356,7 +370,6 @@ export function useExcelRecalcUi(
             }
 
             // Own arrow navigation while Ready: one cell at a time (incl. locked).
-            // Tab/Enter still jump to the next editable via commitAndMove.
             if (!editingRef.current && sel) {
                 const dir = arrowToDir(e.key);
                 if (dir) {
@@ -364,6 +377,29 @@ export function useExcelRecalcUi(
                     e.stopPropagation();
                     const next = stepRef(sel.ref, dir);
                     if (next) moveToRef(sel.sheet, next);
+                    return;
+                }
+
+                // Enter: always one cell vertically (locked or input).
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (sel.editable) {
+                        void commitAndMove(e.shiftKey ? 'up' : 'down');
+                    } else {
+                        const next = stepRef(sel.ref, e.shiftKey ? 'up' : 'down');
+                        if (next) moveToRef(sel.sheet, next);
+                    }
+                    return;
+                }
+                // Tab: always one cell (A4→B4), never skip to next input (that was A4→D4).
+                if (e.key === 'Tab') {
+                    e.preventDefault();
+                    if (sel.editable) {
+                        void commitAndMove(e.shiftKey ? 'left' : 'right');
+                    } else {
+                        const next = stepRef(sel.ref, e.shiftKey ? 'left' : 'right');
+                        if (next) moveToRef(sel.sheet, next);
+                    }
                     return;
                 }
             }
@@ -384,21 +420,6 @@ export function useExcelRecalcUi(
                     editingRef.current = true;
                     setFocusEditSignal((n) => n + 1);
                 }
-                return;
-            }
-
-            if (e.key === 'Enter' && !editingRef.current) {
-                e.preventDefault();
-                void commitAndMove(e.shiftKey ? 'up' : 'down', undefined, {
-                    editableOnly: true,
-                });
-                return;
-            }
-            if (e.key === 'Tab' && !editingRef.current) {
-                e.preventDefault();
-                void commitAndMove(e.shiftKey ? 'left' : 'right', undefined, {
-                    editableOnly: true,
-                });
                 return;
             }
 

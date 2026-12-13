@@ -125,32 +125,20 @@ describe("Integration: File Upload Flow", () => {
         console.log("Created Share ID:", shareId);
     });
 
-    test("POST /shares/:id/chunk - Upload Chunk", async () => {
-        const formData = new FormData();
-        formData.append("chunk", new Blob([fullContent]), "chunk0");
-        formData.append("chunkIndex", "0");
-        formData.append("totalChunks", "1");
-        formData.append("fileName", fileName);
-        formData.append("fileId", fileId);
+    test("Simulate TUS commit + POST /shares/:id/finalize tusComplete", async () => {
+        // Legacy /chunk is gone; mimic onUploadFinish by writing bytes + DB row, then finalize.
+        const uploadDir = path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, "../../uploads"));
+        const shareDir = path.join(uploadDir, shareId);
+        await fs.promises.mkdir(shareDir, { recursive: true });
+        const storedName = `integ_${Date.now()}.txt`;
+        const storagePath = path.join(shareDir, storedName);
+        await fs.promises.writeFile(storagePath, fullContent);
 
-        const res = await fetch(`${BASE_URL}/shares/${shareId}/chunk`, {
-            method: "POST",
-            headers: { "Authorization": `Bearer ${adminToken}` },
-            body: formData
-        });
-        expect(res.status).toBe(200);
-    });
-
-    test("POST /shares/:id/finalize - Finalize Upload", async () => {
-        const payload = {
-            files: [{
-                fileName: fileName,
-                originalName: fileName, // Frontend sends this
-                fileId: fileId,
-                size: fileSize,
-                mimeType: "text/plain"
-            }]
-        };
+        await dbPool.query(
+            `INSERT INTO files (share_id, filename, original_name, size, mime_type, storage_path, scan_status, uploaded_by_recipient)
+             VALUES ($1, $2, $3, $4, $5, $6, 'clean', FALSE)`,
+            [shareId, storedName, fileName, fileSize, "text/plain", storagePath]
+        );
 
         const res = await fetch(`${BASE_URL}/shares/${shareId}/finalize`, {
             method: "POST",
@@ -158,7 +146,7 @@ describe("Integration: File Upload Flow", () => {
                 "Authorization": `Bearer ${adminToken}`,
                 "Content-Type": "application/json"
             },
-            body: JSON.stringify(payload)
+            body: JSON.stringify({ tusComplete: true })
         });
 
         if (res.status !== 200) {
@@ -167,6 +155,7 @@ describe("Integration: File Upload Flow", () => {
         expect(res.status).toBe(200);
         const data = await res.json();
         expect(data.success).toBe(true);
+        expect(data.tusComplete).toBe(true);
     });
 
     test("GET /shares/:id/files/:fileId - Verify Content", async () => {

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { Check, Clock, Loader2, FileQuestion } from 'lucide-react';
 import { API_URL } from '../api/constants';
+import { isValidHttpUrl } from '../lib';
 import { GlobalStyles } from '../components/layout/GlobalStyles';
 import { Footer } from '../components/layout/Footer';
 
@@ -139,7 +140,13 @@ export function ExtendPage() {
                                 </span>
                             </p>
                             <a
-                                href={done.shareUrl}
+                                href={
+                                    isValidHttpUrl(done.shareUrl)
+                                        ? done.shareUrl
+                                        : info?.shareId
+                                          ? `/s/${encodeURIComponent(info.shareId)}`
+                                          : '/'
+                                }
                                 className="inline-block text-primary-300 hover:text-white transition text-sm font-medium"
                             >
                                 Open share

@@ -108,6 +108,56 @@ describe('blind drop route surface (documentation + wiring)', () => {
         expect(src.slice(start, end)).not.toContain('tryStreamPrezip');
     });
 
+    test('owner reverse zip sanitizes entry paths like outbound zip', () => {
+        const start = src.indexOf("apiRouter.get('/reverse/:id/download'");
+        const end = src.indexOf('const publicLimiter');
+        const block = src.slice(start, end);
+        expect(block).toContain('sanitizeZipEntryPath');
+        expect(block).toContain('resolveVirtualFilePath');
+        expect(block).toContain('uniqueZipEntryName');
+        expect(block).toContain("scan_status = 'clean'");
+        expect(block).not.toMatch(/archive\.file\([^)]*original_name\)/);
+    });
+
+    test('owner reverse file list excludes infected/failed scans', () => {
+        const start = src.indexOf("apiRouter.get('/reverse/:id/files'");
+        const block = src.slice(start, start + 1200);
+        expect(block).toContain("scan_status = 'clean'");
+    });
+
+    test('folder delete preserves blind-drop shares when emptied', () => {
+        const start = src.indexOf("apiRouter.delete('/shares/:id/folder'");
+        const end = src.indexOf("apiRouter.get('/reverse/:id/download'");
+        const block = src.slice(start, end > start ? end : start + 8000);
+        expect(block).toContain('isBlindDropShare');
+        expect(block).toContain('count === 0 && !blindDrop');
+    });
+
+    test('upload status uses canAccessUploadStatus (no share-wide recipient bypass)', () => {
+        const start = src.indexOf("apiRouter.get('/uploads/:fileId/status'");
+        const block = src.slice(start, start + 1500);
+        expect(block).toContain('canAccessUploadStatus');
+        expect(block).not.toContain('uploaded_by_recipient === true');
+    });
+
+    test('ui/payload caps in-memory reads', () => {
+        expect(src).toContain('UI_PAYLOAD_MAX_BYTES');
+        expect(src).toContain('File too large for inline preview');
+    });
+
+    test('authenticateToken requires numeric user id', () => {
+        const start = src.indexOf('const authenticateToken');
+        const block = src.slice(start, start + 1200);
+        expect(block).toContain("typeof id !== 'number'");
+    });
+
+    test('recipient notify is deferred to scan-complete handler', () => {
+        expect(src).toContain('setUploadScanCompleteHandler');
+        const commitStart = src.indexOf('tusShareCommitHooks.onShareFileCommitted');
+        const commitBlock = src.slice(commitStart, commitStart + 1200);
+        expect(commitBlock).not.toContain('recipient_upload');
+    });
+
     test('guest upload endpoints are not gated by the blind-drop deny', () => {
         const tokenStart = src.indexOf("apiRouter.post('/public/shares/:id/upload-token'");
         const tokenBlock = src.slice(tokenStart, tokenStart + 2500);

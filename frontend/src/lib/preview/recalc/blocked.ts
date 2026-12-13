@@ -16,7 +16,7 @@ export const BLOCKED_FUNCTION_NAMES = new Set([
     'REGISTER.ID',
 ]);
 
-const FN_RE = /([A-Z][A-Z0-9.]*)\s*\(/gi;
+const FN_RE = /([A-Z_][A-Z0-9_.]*)\s*\(/gi;
 
 export function findBlockedFunctions(formulas: Iterable<string>): string[] {
     const found = new Set<string>();

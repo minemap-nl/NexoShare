@@ -140,6 +140,12 @@ services:
       # SHARE_ZIPS_DIR: /app/backend/uploads/share_zips
       # Optional: extra CSP connect-src / default-src origins (comma-separated)
       # CSP_EXTRA_CONNECT_ORIGINS: https://analytics.example.com
+      # Optional: comma-separated hostnames allowed as private/custom webhook targets
+      # WEBHOOK_ALLOWLIST: hooks.internal.example
+      # Optional: space-separated CSP frame-ancestors for /embed/:id (default: *)
+      # EMBED_FRAME_ANCESTORS: "https://portal.example.com"
+      # Optional: kill-switch to disable client-side Silurus Office preview (DOCX/XLSX/PPTX)
+      # DISABLE_SILURUS_PREVIEW: "1"
     volumes:
       - ./uploads:/app/backend/uploads
     depends_on:
@@ -188,7 +194,7 @@ services:
 ```
 
 
-See [GitHub Releases](https://github.com/minemap-nl/nexoshare/releases) for v1.06 changes.
+See [GitHub Releases](https://github.com/minemap-nl/nexoshare/releases) for v1.08 changes.
 
 4. Start the stack:
 

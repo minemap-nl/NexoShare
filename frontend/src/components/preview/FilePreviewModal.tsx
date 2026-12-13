@@ -102,15 +102,20 @@ const FilePreviewModal: React.FC<FilePreviewProps> = ({
 
     const handleDownload = () => {
         const link = document.createElement('a');
+        let objectUrl: string | null = null;
         if (typeof file === 'string') {
             link.href = stripInlineParam(file);
         } else {
-            link.href = URL.createObjectURL(file);
+            objectUrl = URL.createObjectURL(file);
+            link.href = objectUrl;
         }
         link.download = name;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        if (objectUrl) {
+            window.setTimeout(() => URL.revokeObjectURL(objectUrl!), 1000);
+        }
     };
 
     const renderPreview = () => {
@@ -157,6 +162,7 @@ const FilePreviewModal: React.FC<FilePreviewProps> = ({
                     <LazyWordPreview
                         key={activeKey}
                         file={file}
+                        fileName={name}
                         knownSizeBytes={sizeBytes}
                         onDownload={handleDownload}
                     />

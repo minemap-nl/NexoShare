@@ -1,4 +1,8 @@
 import JSZip from 'jszip';
+import { readZipEntryStringBounded } from './safeZipRead';
+
+const MAX_SLIDE_XML_BYTES = 8 * 1024 * 1024;
+const MAX_TOTAL_XML_BYTES = 32 * 1024 * 1024;
 
 /**
  * Slides (1-based numbers) that reference SmartArt / diagram markup.
@@ -24,10 +28,16 @@ export async function detectPptxSmartArtSlideNumbers(
                 return na - nb;
             });
 
-        for (const path of slides) {
+        let remaining = MAX_TOTAL_XML_BYTES;
+        for (const path of slides.slice(0, 300)) {
+            if (remaining <= 0) break;
             const num = parseInt(path.match(/slide(\d+)/i)?.[1] || '0', 10);
             if (!num) continue;
-            const xml = await zip.file(path)!.async('string');
+            const xml = await readZipEntryStringBounded(
+                zip.file(path)!,
+                Math.min(MAX_SLIDE_XML_BYTES, remaining)
+            );
+            remaining -= xml.length;
             if (
                 /dgm:|smartArt|diagram|dsp:drawing/i.test(xml) ||
                 (hasDiagramParts && /a:graphicData[^>]+dgm|http:\/\/schemas\.openxmlformats\.org\/drawingml\/2006\/diagram/i.test(xml))
@@ -37,8 +47,12 @@ export async function detectPptxSmartArtSlideNumbers(
             }
             const relsPath = `ppt/slides/_rels/slide${num}.xml.rels`;
             const rels = zip.file(relsPath);
-            if (rels) {
-                const relXml = await rels.async('string');
+            if (rels && remaining > 0) {
+                const relXml = await readZipEntryStringBounded(
+                    rels,
+                    Math.min(MAX_SLIDE_XML_BYTES, remaining)
+                );
+                remaining -= relXml.length;
                 if (/diagram|smartArt|dgm/i.test(relXml)) hits.add(num);
             }
         }

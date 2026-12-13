@@ -9,7 +9,7 @@ import {
     XCircle, FileQuestion, CloudUpload, Eye,
     Copy, Plus, AlertCircle, ArrowRight, ChevronDown, Edit,
     Mail, Type, HardDrive, Calendar, MessageSquare, Globe,
-    Sparkles, FileArchive, Contact, Lock as LockIcon
+    Sparkles, FileArchive, Contact, Lock as LockIcon, SlidersHorizontal
 } from 'lucide-react';
 import axios from 'axios';
 import DOMPurify from 'dompurify';
@@ -36,13 +36,13 @@ import {
     getBackoffDelay,
     generateUUID,
     isValidHttpUrl,
+    isAllowedBrandingUrl,
     sortFiles,
     synthesizeDirectoryItems,
     traverseFileTree,
     processHandle,
 } from '../lib';
 import type { UploadItem, FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle } from '../types/upload';
-import { contrastForeground, isValidHexColor, shadeHex } from '../lib/brandingDocument';
 import { useAppConfig } from '../context/AppConfigContext';
 import { useUI } from '../context/UIContext';
 import { GlobalStyles } from '../components/layout/GlobalStyles';
@@ -52,6 +52,15 @@ import { CopyButton } from '../components/ui/CopyButton';
 import { Checkbox } from '../components/ui/Checkbox';
 import { ExtensionSelector } from '../components/ui/ExtensionSelector';
 import { Tooltip } from '../components/ui/Tooltip';
+import { SharePolicyEditor } from '../components/settings/SharePolicyEditor';
+import { PresetsManager } from '../components/settings/PresetsManager';
+import {
+    getShareDefaultsFromConfig,
+    getAdminPresetsFromConfig,
+    type SharePolicyField,
+    type SharePolicyValues,
+    type SharePresetConfig,
+} from '../lib/sharePresets';
 
 /** Demo: informative banner + frozen, greyed panel (no focus, edit, or text selection). */
 function DemoServerLockedChrome({
@@ -92,19 +101,6 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
     const [newUser, setNewUser] = useState({ email: '', name: '', password: '', is_admin: false });
     const [editUser, setEditUser] = useState<any>(null);
     const { notify, confirm, isConfirming, isPreviewing } = useUI();
-
-    // Accent colour (Branding): live preview + auto contrast + CSS variable surface
-    const accentIsValid = isValidHexColor(config.brandPrimary);
-    const accentPreviewBg = accentIsValid ? (config.brandPrimary as string) : '#0d9488';
-    const accentPreviewFg = contrastForeground(accentPreviewBg);
-    const accentPickerValue = accentIsValid ? shadeHex(config.brandPrimary, 0) : '#0d9488';
-    const brandCssPreview = {
-        '--brand-primary': accentPreviewBg,
-        '--brand-primary-fg': accentPreviewFg,
-        '--brand-gradient-start': shadeHex(accentPreviewBg, -0.25),
-        '--brand-gradient-mid': shadeHex(accentPreviewBg, 0.08),
-        '--brand-gradient-end': shadeHex(accentPreviewBg, -0.15),
-    } as React.CSSProperties;
 
     useEscapeKey(() => setEditUser(null), !!editUser && !isConfirming && !isPreviewing);
 
@@ -204,6 +200,10 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
     };
 
     const fetchAdminShares = useCallback(async () => {
+        if (config?.demoMode) {
+            setAdminShares([]);
+            return;
+        }
         setAdminSharesLoading(true);
         try {
             const res = await fetch(`${API_URL}/admin/shares`, { credentials: 'include' });
@@ -216,7 +216,7 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
         } finally {
             setAdminSharesLoading(false);
         }
-    }, []);
+    }, [config?.demoMode]);
 
     const revokeAdminShare = (id: string) => {
         confirm('Revoke this share permanently? Files will be deleted.', async () => {
@@ -421,15 +421,39 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
         }
     };
 
-    const tabClass = (id: string) => `flex-1 text-center px-4 md:px-6 py-4 font-bold border-b-2 transition duration-300 whitespace-nowrap text-sm md:text-base ${activeTab === id ? 'border-primary-400 text-white bg-neutral-900' : 'border-transparent text-neutral-400 hover:text-white hover:bg-neutral-900'}`;
+    const tabClass = (id: string) => `flex-auto shrink-0 text-center px-3.5 py-3.5 font-bold border-b-2 transition duration-200 whitespace-nowrap text-sm ${activeTab === id ? 'border-primary-400 text-white bg-neutral-900' : 'border-transparent text-neutral-400 hover:text-white hover:bg-neutral-900'}`;
 
     const isDemo = !!config.demoMode;
+    const shareDefaults = getShareDefaultsFromConfig(config);
+    const adminPresets = getAdminPresetsFromConfig(config);
+
+    const handleShareDefaultsChange = (nextValues: SharePolicyValues, nextLocked: SharePolicyField[]) => {
+        setConfig((prev: any) => ({
+            ...prev,
+            shareDefaults: {
+                values: nextValues,
+                lockedFields: nextLocked,
+            },
+            ...(typeof nextValues.expirationVal === 'number' ? { defaultExpirationVal: nextValues.expirationVal } : {}),
+            ...(nextValues.expirationUnit ? { defaultExpirationUnit: nextValues.expirationUnit } : {}),
+            ...(typeof nextValues.reverseMaxSizeVal === 'number' ? { reverseDefaultMaxSizeVal: nextValues.reverseMaxSizeVal } : {}),
+            ...(nextValues.reverseMaxSizeUnit ? { reverseDefaultMaxSizeUnit: nextValues.reverseMaxSizeUnit } : {}),
+        }));
+    };
+
+    const handleAdminPresetsChange = (nextPresets: SharePresetConfig[]) => {
+        setConfig((prev: any) => ({
+            ...prev,
+            sharePresets: nextPresets,
+        }));
+    };
 
     return (
         <div className="bg-neutral-900 rounded-xl border border-neutral-800 overflow-hidden max-w-4xl mx-auto shadow-xl anim-slide">
             <div className="flex border-b border-neutral-800 bg-black/50 overflow-x-auto scrollbar-hide">
                 <button onClick={() => setActiveTab('general')} className={tabClass('general')}>General</button>
                 <button onClick={() => setActiveTab('system')} className={tabClass('system')}>System</button>
+                <button onClick={() => setActiveTab('presets')} className={tabClass('presets')}>Defaults &amp; Presets</button>
                 <button onClick={() => setActiveTab('security')} className={tabClass('security')}>Security</button>
                 <button onClick={() => { setActiveTab('shares'); void fetchAdminShares(); }} className={tabClass('shares')}>Shares</button>
                 <button onClick={() => setActiveTab('smtp')} className={tabClass('smtp')}>SMTP</button>
@@ -468,7 +492,7 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                 </label>
                             </div>
                             {/* De src checkt nu of het begint met http, zo niet plakt hij er niets voor (relatief) */}
-                            {config.logoUrl && <img src={config.logoUrl} alt="Logo Preview" className="mt-2 h-10 object-contain bg-neutral-800/50 p-1 rounded" />}
+                            {config.logoUrl && isAllowedBrandingUrl(config.logoUrl) && <img src={config.logoUrl} alt="Logo Preview" className="mt-2 h-10 object-contain bg-neutral-800/50 p-1 rounded" />}
                         </div>
 
                         <div>
@@ -484,71 +508,7 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                     }} />
                                 </label>
                             </div>
-                            {config.faviconUrl && <img src={config.faviconUrl} alt="Favicon Preview" className="mt-2 w-8 h-8 object-contain bg-neutral-800/50 p-1 rounded" />}
-                        </div>
-                        <div>
-                            <label className="label-form" htmlFor="brand-primary-hex">Accent color</label>
-                            <div className="flex items-center gap-3">
-                                <input
-                                    type="color"
-                                    aria-label="Pick accent color"
-                                    className="h-12 w-14 shrink-0 cursor-pointer rounded-lg border border-neutral-700 bg-black p-1"
-                                    value={accentPickerValue}
-                                    onChange={e => setConfig({ ...config, brandPrimary: e.target.value })}
-                                />
-                                <input
-                                    id="brand-primary-hex"
-                                    className="input-field max-w-[10rem] font-mono"
-                                    placeholder="#0d9488"
-                                    maxLength={7}
-                                    value={config.brandPrimary || ''}
-                                    onChange={e => setConfig({ ...config, brandPrimary: e.target.value.trim() })}
-                                />
-                                <div
-                                    className="flex h-12 min-w-[7rem] items-center justify-center rounded-lg px-4 text-sm font-bold shadow-lg transition-colors"
-                                    style={{ backgroundColor: accentPreviewBg, color: accentPreviewFg }}
-                                    aria-label="Accent color preview"
-                                >
-                                    Preview
-                                </div>
-                                {config.brandPrimary && (
-                                    <button type="button" onClick={() => setConfig({ ...config, brandPrimary: '' })} className="text-xs text-neutral-400 hover:text-white transition">Reset</button>
-                                )}
-                            </div>
-                            {config.brandPrimary && !accentIsValid && (
-                                <p className="mt-2 text-xs text-red-400">Use a hex color like #0d9488 or #0af.</p>
-                            )}
-                            <p className="mt-2 text-xs text-neutral-500">
-                                Used for buttons and highlights. Text color on top (black or white) is chosen automatically for contrast. Leave empty for the default teal.
-                            </p>
-                            {/* Live CSS-variables surface (same vars applied to document by applyBrandCssVariables) */}
-                            <div
-                                className="mt-4 rounded-xl border border-neutral-700 overflow-hidden"
-                                style={brandCssPreview}
-                                data-testid="brand-css-preview"
-                            >
-                                <div
-                                    className="px-4 py-3 text-sm font-bold"
-                                    style={{
-                                        background: 'linear-gradient(135deg, var(--brand-gradient-start), var(--brand-gradient-mid), var(--brand-gradient-end))',
-                                        color: 'var(--brand-primary-fg)',
-                                    }}
-                                >
-                                    Brand gradient preview
-                                </div>
-                                <div className="bg-neutral-950 p-4 flex flex-wrap gap-3 items-center">
-                                    <button
-                                        type="button"
-                                        className="px-4 py-2 rounded-lg text-sm font-bold"
-                                        style={{ background: 'var(--brand-primary)', color: 'var(--brand-primary-fg)' }}
-                                    >
-                                        Primary button
-                                    </button>
-                                    <span className="text-xs font-mono text-neutral-500">
-                                        --brand-primary {accentPreviewBg}
-                                    </span>
-                                </div>
-                            </div>
+                            {config.faviconUrl && isAllowedBrandingUrl(config.faviconUrl) && <img src={config.faviconUrl} alt="Favicon Preview" className="mt-2 w-8 h-8 object-contain bg-neutral-800/50 p-1 rounded" />}
                         </div>
                         <div><label className="label-form">App URL</label><input className="input-field" placeholder="https://share.domain.nl" value={config.appUrl || ''} onChange={e => setConfig({ ...config, appUrl: e.target.value })} /></div>
 
@@ -645,7 +605,7 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                             </div>
                         </div>
                         {isDemo && typeof config.demoMaxFileMb === 'number' && (
-                            <p className="text-xs text-cyan-400/90">
+                                    <p className="text-xs text-cyan-400/90">
                                 Demo: max share size and ClamAV scan limit are both enforced at {config.demoMaxFileMb} MB — nothing larger is accepted.
                             </p>
                         )}
@@ -698,19 +658,9 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                         <h4 className="text-white font-bold text-lg mt-6 mb-4 flex gap-2 border-t border-neutral-800 pt-6">Features</h4>
                         <div className="space-y-3 mb-6">
                             <Checkbox
-                                checked={config.featureLiveShares !== false}
-                                onChange={e => setConfig({ ...config, featureLiveShares: e.target.checked })}
-                                label="Live shares (living folders)"
-                            />
-                            <Checkbox
                                 checked={config.featureReverseEmbed !== false}
                                 onChange={e => setConfig({ ...config, featureReverseEmbed: e.target.checked })}
                                 label="Reverse shares & embed widgets"
-                            />
-                            <Checkbox
-                                checked={config.featureReadableSlugs !== false}
-                                onChange={e => setConfig({ ...config, featureReadableSlugs: e.target.checked })}
-                                label="Readable share links (dice)"
                             />
                             <Checkbox
                                 checked={config.featureWebhooks !== false}
@@ -735,7 +685,16 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                         type="number" min="0"
                                         className="input-field w-24"
                                         value={config.defaultExpirationVal ?? ''}
-                                        onChange={e => setConfig({ ...config, defaultExpirationVal: e.target.value === '' ? '' : parseInt(e.target.value) })}
+                                        onChange={e => {
+                                            const v = e.target.value === '' ? '' : parseInt(e.target.value);
+                                            setConfig((prev: any) => ({
+                                                ...prev,
+                                                defaultExpirationVal: v,
+                                                ...(typeof v === 'number' && !Number.isNaN(v)
+                                                    ? { shareDefaults: { ...getShareDefaultsFromConfig(prev), values: { ...getShareDefaultsFromConfig(prev).values, expirationVal: v } } }
+                                                    : {}),
+                                            }));
+                                        }}
                                         onBlur={() => { if (config.defaultExpirationVal === '') setConfig({ ...config, defaultExpirationVal: 1 }) }}
                                         placeholder="1"
                                     />
@@ -743,7 +702,14 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                         <select
                                             className="input-field appearance-none pr-10"
                                             value={config.defaultExpirationUnit || 'Weeks'}
-                                            onChange={e => setConfig({ ...config, defaultExpirationUnit: e.target.value })}
+                                            onChange={e => {
+                                                const u = e.target.value;
+                                                setConfig((prev: any) => ({
+                                                    ...prev,
+                                                    defaultExpirationUnit: u,
+                                                    shareDefaults: { ...getShareDefaultsFromConfig(prev), values: { ...getShareDefaultsFromConfig(prev).values, expirationUnit: u as any } },
+                                                }));
+                                            }}
                                         >
                                             {UNITS.map(u => (
                                                 <option key={u} value={u}>{getUnitLabel(config.defaultExpirationVal || 1, u)}</option>
@@ -791,10 +757,16 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                     min="1"
                                     className="input-field"
                                     value={config.reverseDefaultMaxSizeVal ?? 1}
-                                    onChange={e => setConfig({
-                                        ...config,
-                                        reverseDefaultMaxSizeVal: e.target.value === '' ? '' : parseInt(e.target.value),
-                                    })}
+                                    onChange={e => {
+                                        const v = e.target.value === '' ? '' : parseInt(e.target.value);
+                                        setConfig((prev: any) => ({
+                                            ...prev,
+                                            reverseDefaultMaxSizeVal: v,
+                                            ...(typeof v === 'number' && !Number.isNaN(v)
+                                                ? { shareDefaults: { ...getShareDefaultsFromConfig(prev), values: { ...getShareDefaultsFromConfig(prev).values, reverseMaxSizeVal: v } } }
+                                                : {}),
+                                        }));
+                                    }}
                                     onBlur={() => {
                                         if (!config.reverseDefaultMaxSizeVal) {
                                             setConfig({ ...config, reverseDefaultMaxSizeVal: 1 });
@@ -808,7 +780,14 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                     <select
                                         className="input-field appearance-none pr-10"
                                         value={config.reverseDefaultMaxSizeUnit || 'GB'}
-                                        onChange={e => setConfig({ ...config, reverseDefaultMaxSizeUnit: e.target.value })}
+                                        onChange={e => {
+                                            const u = e.target.value;
+                                            setConfig((prev: any) => ({
+                                                ...prev,
+                                                reverseDefaultMaxSizeUnit: u,
+                                                shareDefaults: { ...getShareDefaultsFromConfig(prev), values: { ...getShareDefaultsFromConfig(prev).values, reverseMaxSizeUnit: u as any } },
+                                            }));
+                                        }}
                                     >
                                         <option>MB</option>
                                         <option>GB</option>
@@ -836,24 +815,112 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                     </DemoServerLockedChrome>
                 )}
 
+                {activeTab === 'presets' && (
+                    <DemoServerLockedChrome show={isDemo}>
+                    <div className="space-y-8 anim-fade">
+                        <div>
+                            <h3 className="heading-panel mb-2 flex items-center gap-2">
+                                <SlidersHorizontal className="w-6 h-6 text-neutral-400" />
+                                Share Defaults &amp; Presets
+                            </h3>
+                            <p className="text-xs text-neutral-400">
+                                Configure default or locked settings for new shares and file requests, and manage quick-select presets.
+                            </p>
+                        </div>
+
+                        <div className="rounded-xl border border-neutral-800 bg-black/35 p-4 space-y-3">
+                            <Checkbox
+                                checked={config.featurePresets !== false}
+                                onChange={e => setConfig({ ...config, featurePresets: e.target.checked })}
+                                label="Enable share presets"
+                            />
+                            <p className="text-xs text-neutral-500 -mt-1.5 ml-7">
+                                Shows quick-select preset buttons when creating normal shares or file request links. Turn off to use only the global defaults below.
+                            </p>
+
+                            <div className={`pt-2 border-t border-neutral-800/80 ${config.featurePresets === false ? 'opacity-50 pointer-events-none' : ''}`}>
+                                <Checkbox
+                                    checked={config.allowUserPresets === true}
+                                    disabled={config.featurePresets === false || isDemo}
+                                    onChange={e => setConfig({ ...config, allowUserPresets: e.target.checked })}
+                                    label="Allow users to create personal presets"
+                                />
+                                <p className="text-xs text-neutral-500 mt-1 ml-7">
+                                    Off by default. When enabled, users can manage their own presets under <span className="text-neutral-300">My Profile → General</span>. Globally locked settings still apply.
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="space-y-3 border-t border-neutral-800 pt-6">
+                            <div>
+                                <h4 className="text-white font-bold text-base">Global Share Defaults &amp; Locks</h4>
+                                <p className="text-xs text-neutral-500 mt-1">
+                                    Pre-filled when no preset is selected. Switch any setting to <span className="text-amber-300 font-semibold">Locked</span> to enforce it across all shares and presets.
+                                </p>
+                            </div>
+                            <SharePolicyEditor
+                                mode="all"
+                                values={shareDefaults.values}
+                                lockedFields={shareDefaults.lockedFields}
+                                allowLocking
+                                allowNeverExpire={config.allowNeverExpire !== false}
+                                onChange={handleShareDefaultsChange}
+                            />
+                        </div>
+
+                        {config.featurePresets !== false && (
+                            <div className="space-y-3 border-t border-neutral-800 pt-6">
+                                <div>
+                                    <h4 className="text-white font-bold text-base">Admin Presets</h4>
+                                    <p className="text-xs text-neutral-500 mt-1">
+                                        Shared templates for normal shares and reverse file requests. Within each preset you can also lock individual settings.
+                                    </p>
+                                </div>
+                                <PresetsManager
+                                    scope="admin"
+                                    presets={adminPresets}
+                                    globalLockedFields={shareDefaults.lockedFields}
+                                    allowNeverExpire={config.allowNeverExpire !== false}
+                                    featureReverseEnabled={config.featureReverseEmbed !== false}
+                                    onChange={handleAdminPresetsChange}
+                                    disabled={isDemo}
+                                />
+                            </div>
+                        )}
+
+                        <div className="pt-2">
+                            <button onClick={save} className="bg-gradient-brand hover:brightness-90 text-white px-6 py-2 rounded-lg font-bold transition btn-press">
+                                Save
+                            </button>
+                        </div>
+                    </div>
+                    </DemoServerLockedChrome>
+                )}
+
                 {activeTab === 'shares' && (
+                    <DemoServerLockedChrome show={isDemo}>
                     <div className="space-y-4 anim-fade">
                         <div className="flex items-center justify-between gap-3">
                             <h3 className="heading-panel flex gap-2"><Share2 className="w-6 h-6 text-neutral-400" /> All shares</h3>
                             <button
                                 type="button"
+                                disabled={isDemo}
                                 onClick={() => void fetchAdminShares()}
                                 className="text-xs text-neutral-400 hover:text-white border border-neutral-700 px-3 py-1.5 rounded-lg transition"
                             >
                                 Refresh
                             </button>
                         </div>
-                        {adminSharesLoading && (
+                        {isDemo && (
+                            <p className="text-neutral-400 text-sm">Admin share overview and revocation are disabled in demo mode.</p>
+                        )}
+                        {!isDemo && adminSharesLoading && (
                             <div className="flex justify-center py-8"><Loader2 className="w-6 h-6 animate-spin text-primary-400" /></div>
                         )}
-                        {!adminSharesLoading && adminShares.length === 0 && (
+                        {!isDemo && !adminSharesLoading && adminShares.length === 0 && (
                             <p className="text-neutral-500 text-sm">No shares found.</p>
                         )}
+                        {!isDemo && (
                         <div className="space-y-2">
                             {adminShares.map((s) => (
                                 <div
@@ -863,11 +930,8 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                     <div className="min-w-0">
                                         <div className="flex flex-wrap items-center gap-2">
                                             <span className="font-semibold text-white truncate">{s.name || s.id}</span>
-                                            {s.is_live && (
-                                                <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800">Live</span>
-                                            )}
                                             {s.allow_recipient_uploads && (
-                                                <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-sky-950/60 text-sky-300 border border-sky-800">Reverse</span>
+                                                <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-sky-950/60 text-sky-300 border border-sky-800">Request</span>
                                             )}
                                         </div>
                                         <p className="text-xs text-neutral-500 mt-1 truncate">
@@ -884,7 +948,9 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                 </div>
                             ))}
                         </div>
+                        )}
                     </div>
+                    </DemoServerLockedChrome>
                 )}
 
                 {activeTab === 'security' && (
