@@ -42,6 +42,7 @@ import {
     processHandle,
 } from '../lib';
 import type { UploadItem, FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle } from '../types/upload';
+import { contrastForeground, isValidHexColor, shadeHex } from '../lib/brandingDocument';
 import { useAppConfig } from '../context/AppConfigContext';
 import { useUI } from '../context/UIContext';
 import { GlobalStyles } from '../components/layout/GlobalStyles';
@@ -86,9 +87,24 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
     const [activeTab, setActiveTab] = useState('general');
     const [users, setUsers] = useState<any[]>([]);
     const [contacts, setContacts] = useState<any[]>([]);
+    const [adminShares, setAdminShares] = useState<any[]>([]);
+    const [adminSharesLoading, setAdminSharesLoading] = useState(false);
     const [newUser, setNewUser] = useState({ email: '', name: '', password: '', is_admin: false });
     const [editUser, setEditUser] = useState<any>(null);
     const { notify, confirm, isConfirming, isPreviewing } = useUI();
+
+    // Accent colour (Branding): live preview + auto contrast + CSS variable surface
+    const accentIsValid = isValidHexColor(config.brandPrimary);
+    const accentPreviewBg = accentIsValid ? (config.brandPrimary as string) : '#0d9488';
+    const accentPreviewFg = contrastForeground(accentPreviewBg);
+    const accentPickerValue = accentIsValid ? shadeHex(config.brandPrimary, 0) : '#0d9488';
+    const brandCssPreview = {
+        '--brand-primary': accentPreviewBg,
+        '--brand-primary-fg': accentPreviewFg,
+        '--brand-gradient-start': shadeHex(accentPreviewBg, -0.25),
+        '--brand-gradient-mid': shadeHex(accentPreviewBg, 0.08),
+        '--brand-gradient-end': shadeHex(accentPreviewBg, -0.15),
+    } as React.CSSProperties;
 
     useEscapeKey(() => setEditUser(null), !!editUser && !isConfirming && !isPreviewing);
 
@@ -185,6 +201,36 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                 if (Array.isArray(data)) setUsers(data);
             }
         } catch (e) { console.error(e); }
+    };
+
+    const fetchAdminShares = useCallback(async () => {
+        setAdminSharesLoading(true);
+        try {
+            const res = await fetch(`${API_URL}/admin/shares`, { credentials: 'include' });
+            if (res.ok) {
+                const data = await res.json();
+                if (Array.isArray(data)) setAdminShares(data);
+            }
+        } catch (e) {
+            console.error(e);
+        } finally {
+            setAdminSharesLoading(false);
+        }
+    }, []);
+
+    const revokeAdminShare = (id: string) => {
+        confirm('Revoke this share permanently? Files will be deleted.', async () => {
+            const res = await fetch(`${API_URL}/admin/shares/${encodeURIComponent(id)}`, {
+                method: 'DELETE',
+                credentials: 'include',
+            });
+            if (res.ok) {
+                setAdminShares(prev => prev.filter(s => s.id !== id));
+                notify('Share revoked', 'success');
+            } else {
+                notify('Revoke failed', 'error');
+            }
+        });
     };
 
     const fetchContacts = async () => {
@@ -385,6 +431,7 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                 <button onClick={() => setActiveTab('general')} className={tabClass('general')}>General</button>
                 <button onClick={() => setActiveTab('system')} className={tabClass('system')}>System</button>
                 <button onClick={() => setActiveTab('security')} className={tabClass('security')}>Security</button>
+                <button onClick={() => { setActiveTab('shares'); void fetchAdminShares(); }} className={tabClass('shares')}>Shares</button>
                 <button onClick={() => setActiveTab('smtp')} className={tabClass('smtp')}>SMTP</button>
                 <button onClick={() => setActiveTab('sso')} className={tabClass('sso')}>SSO</button>
                 <button onClick={() => setActiveTab('users')} className={tabClass('users')}>Users</button>
@@ -438,6 +485,70 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                                 </label>
                             </div>
                             {config.faviconUrl && <img src={config.faviconUrl} alt="Favicon Preview" className="mt-2 w-8 h-8 object-contain bg-neutral-800/50 p-1 rounded" />}
+                        </div>
+                        <div>
+                            <label className="label-form" htmlFor="brand-primary-hex">Accent color</label>
+                            <div className="flex items-center gap-3">
+                                <input
+                                    type="color"
+                                    aria-label="Pick accent color"
+                                    className="h-12 w-14 shrink-0 cursor-pointer rounded-lg border border-neutral-700 bg-black p-1"
+                                    value={accentPickerValue}
+                                    onChange={e => setConfig({ ...config, brandPrimary: e.target.value })}
+                                />
+                                <input
+                                    id="brand-primary-hex"
+                                    className="input-field max-w-[10rem] font-mono"
+                                    placeholder="#0d9488"
+                                    maxLength={7}
+                                    value={config.brandPrimary || ''}
+                                    onChange={e => setConfig({ ...config, brandPrimary: e.target.value.trim() })}
+                                />
+                                <div
+                                    className="flex h-12 min-w-[7rem] items-center justify-center rounded-lg px-4 text-sm font-bold shadow-lg transition-colors"
+                                    style={{ backgroundColor: accentPreviewBg, color: accentPreviewFg }}
+                                    aria-label="Accent color preview"
+                                >
+                                    Preview
+                                </div>
+                                {config.brandPrimary && (
+                                    <button type="button" onClick={() => setConfig({ ...config, brandPrimary: '' })} className="text-xs text-neutral-400 hover:text-white transition">Reset</button>
+                                )}
+                            </div>
+                            {config.brandPrimary && !accentIsValid && (
+                                <p className="mt-2 text-xs text-red-400">Use a hex color like #0d9488 or #0af.</p>
+                            )}
+                            <p className="mt-2 text-xs text-neutral-500">
+                                Used for buttons and highlights. Text color on top (black or white) is chosen automatically for contrast. Leave empty for the default teal.
+                            </p>
+                            {/* Live CSS-variables surface (same vars applied to document by applyBrandCssVariables) */}
+                            <div
+                                className="mt-4 rounded-xl border border-neutral-700 overflow-hidden"
+                                style={brandCssPreview}
+                                data-testid="brand-css-preview"
+                            >
+                                <div
+                                    className="px-4 py-3 text-sm font-bold"
+                                    style={{
+                                        background: 'linear-gradient(135deg, var(--brand-gradient-start), var(--brand-gradient-mid), var(--brand-gradient-end))',
+                                        color: 'var(--brand-primary-fg)',
+                                    }}
+                                >
+                                    Brand gradient preview
+                                </div>
+                                <div className="bg-neutral-950 p-4 flex flex-wrap gap-3 items-center">
+                                    <button
+                                        type="button"
+                                        className="px-4 py-2 rounded-lg text-sm font-bold"
+                                        style={{ background: 'var(--brand-primary)', color: 'var(--brand-primary-fg)' }}
+                                    >
+                                        Primary button
+                                    </button>
+                                    <span className="text-xs font-mono text-neutral-500">
+                                        --brand-primary {accentPreviewBg}
+                                    </span>
+                                </div>
+                            </div>
                         </div>
                         <div><label className="label-form">App URL</label><input className="input-field" placeholder="https://share.domain.nl" value={config.appUrl || ''} onChange={e => setConfig({ ...config, appUrl: e.target.value })} /></div>
 
@@ -584,6 +695,35 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                             />
                             <p className="text-neutral-500 text-xs mt-1">Minimum 8 for safety.</p>
                         </div>
+                        <h4 className="text-white font-bold text-lg mt-6 mb-4 flex gap-2 border-t border-neutral-800 pt-6">Features</h4>
+                        <div className="space-y-3 mb-6">
+                            <Checkbox
+                                checked={config.featureLiveShares !== false}
+                                onChange={e => setConfig({ ...config, featureLiveShares: e.target.checked })}
+                                label="Live shares (living folders)"
+                            />
+                            <Checkbox
+                                checked={config.featureReverseEmbed !== false}
+                                onChange={e => setConfig({ ...config, featureReverseEmbed: e.target.checked })}
+                                label="Reverse shares & embed widgets"
+                            />
+                            <Checkbox
+                                checked={config.featureReadableSlugs !== false}
+                                onChange={e => setConfig({ ...config, featureReadableSlugs: e.target.checked })}
+                                label="Readable share links (dice)"
+                            />
+                            <Checkbox
+                                checked={config.featureWebhooks !== false}
+                                onChange={e => setConfig({ ...config, featureWebhooks: e.target.checked })}
+                                label="Outbound webhooks"
+                            />
+                            <Checkbox
+                                checked={config.allowNeverExpire !== false}
+                                onChange={e => setConfig({ ...config, allowNeverExpire: e.target.checked })}
+                                label="Allow never-expire shares"
+                            />
+                        </div>
+
                         <h4 className="text-white font-bold text-lg mt-6 mb-4 flex gap-2 border-t border-neutral-800 pt-6">Expiration Times Policy</h4>
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
@@ -642,6 +782,46 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                             </div>
                         </div>
 
+                        <h4 className="text-white font-bold text-lg mt-6 mb-4 flex gap-2 border-t border-neutral-800 pt-6">Reverse / request upload defaults</h4>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+                            <div>
+                                <label className="label-form">Default reverse max size</label>
+                                <input
+                                    type="number"
+                                    min="1"
+                                    className="input-field"
+                                    value={config.reverseDefaultMaxSizeVal ?? 1}
+                                    onChange={e => setConfig({
+                                        ...config,
+                                        reverseDefaultMaxSizeVal: e.target.value === '' ? '' : parseInt(e.target.value),
+                                    })}
+                                    onBlur={() => {
+                                        if (!config.reverseDefaultMaxSizeVal) {
+                                            setConfig({ ...config, reverseDefaultMaxSizeVal: 1 });
+                                        }
+                                    }}
+                                />
+                            </div>
+                            <div>
+                                <label className="label-form">Unit</label>
+                                <div className="relative">
+                                    <select
+                                        className="input-field appearance-none pr-10"
+                                        value={config.reverseDefaultMaxSizeUnit || 'GB'}
+                                        onChange={e => setConfig({ ...config, reverseDefaultMaxSizeUnit: e.target.value })}
+                                    >
+                                        <option>MB</option>
+                                        <option>GB</option>
+                                        <option>TB</option>
+                                    </select>
+                                    <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-neutral-500 pointer-events-none" />
+                                </div>
+                            </div>
+                        </div>
+                        <p className="text-xs text-neutral-500 -mt-4 mb-4">
+                            Capped by the global max size above. Align with ClamAV StreamMaxLength when scanning large guest uploads.
+                        </p>
+
                         <h3 className="heading-panel mt-8 mb-6 flex gap-2"><FileArchive className="w-6 h-6 text-neutral-400" /> Compression (Zip)</h3>
                         <div><label className="label-form">Compression Level (0-9)</label><input type="range" min="0" max="9" className="w-full accent-primary" value={config.zipLevel || 5} onChange={e => setConfig({ ...config, zipLevel: parseInt(e.target.value) })} /><div className="text-white text-center font-bold mt-2">{config.zipLevel || 5}</div></div>
                         <div className="pt-2">
@@ -654,6 +834,57 @@ export function ConfigTabs({ user, onRestartSetup }: { user: any, onRestartSetup
                         <button onClick={save} className="bg-gradient-brand hover:brightness-90 text-white px-6 py-2 rounded-lg font-bold mt-4 transition btn-press">Save</button>
                     </div>
                     </DemoServerLockedChrome>
+                )}
+
+                {activeTab === 'shares' && (
+                    <div className="space-y-4 anim-fade">
+                        <div className="flex items-center justify-between gap-3">
+                            <h3 className="heading-panel flex gap-2"><Share2 className="w-6 h-6 text-neutral-400" /> All shares</h3>
+                            <button
+                                type="button"
+                                onClick={() => void fetchAdminShares()}
+                                className="text-xs text-neutral-400 hover:text-white border border-neutral-700 px-3 py-1.5 rounded-lg transition"
+                            >
+                                Refresh
+                            </button>
+                        </div>
+                        {adminSharesLoading && (
+                            <div className="flex justify-center py-8"><Loader2 className="w-6 h-6 animate-spin text-primary-400" /></div>
+                        )}
+                        {!adminSharesLoading && adminShares.length === 0 && (
+                            <p className="text-neutral-500 text-sm">No shares found.</p>
+                        )}
+                        <div className="space-y-2">
+                            {adminShares.map((s) => (
+                                <div
+                                    key={s.id}
+                                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-neutral-800 bg-black/40 px-4 py-3"
+                                >
+                                    <div className="min-w-0">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <span className="font-semibold text-white truncate">{s.name || s.id}</span>
+                                            {s.is_live && (
+                                                <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800">Live</span>
+                                            )}
+                                            {s.allow_recipient_uploads && (
+                                                <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-sky-950/60 text-sky-300 border border-sky-800">Reverse</span>
+                                            )}
+                                        </div>
+                                        <p className="text-xs text-neutral-500 mt-1 truncate">
+                                            {s.owner_email || `user #${s.user_id}`} · {s.file_count ?? 0} files · {s.id}
+                                        </p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => revokeAdminShare(s.id)}
+                                        className="shrink-0 text-xs font-bold text-red-400 hover:text-red-300 border border-red-900/50 hover:bg-red-950/40 px-3 py-1.5 rounded-lg transition"
+                                    >
+                                        Revoke
+                                    </button>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
                 )}
 
                 {activeTab === 'security' && (

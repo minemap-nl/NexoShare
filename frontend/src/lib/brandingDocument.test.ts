@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
-import { applyDocumentFavicon } from './brandingDocument';
+import { applyBrandCssVariables, applyDocumentFavicon, contrastForeground, isValidHexColor } from './brandingDocument';
 
 describe('applyDocumentFavicon', () => {
     beforeEach(() => {
@@ -30,5 +30,49 @@ describe('applyDocumentFavicon', () => {
 
         expect(document.querySelector('link[href="/favicon.svg"]')).not.toBeNull();
         expect(document.querySelectorAll('link[data-nexoshare-favicon]').length).toBe(0);
+    });
+});
+
+describe('contrastForeground', () => {
+    it('returns white on dark colors and black on light colors', () => {
+        expect(contrastForeground('#000000')).toBe('#ffffff');
+        expect(contrastForeground('#0f766e')).toBe('#ffffff');
+        expect(contrastForeground('#0d9488')).toBe('#000000');
+        expect(contrastForeground('#ffffff')).toBe('#000000');
+        expect(contrastForeground('#fde047')).toBe('#000000');
+        expect(contrastForeground('#fff')).toBe('#000000');
+    });
+
+    it('falls back to white for invalid input', () => {
+        expect(contrastForeground('nope')).toBe('#ffffff');
+    });
+});
+
+describe('isValidHexColor', () => {
+    it('accepts #RGB and #RRGGBB only', () => {
+        expect(isValidHexColor('#abc')).toBe(true);
+        expect(isValidHexColor('#AABBCC')).toBe(true);
+        expect(isValidHexColor('abc')).toBe(false);
+        expect(isValidHexColor('#abcd')).toBe(false);
+        expect(isValidHexColor('red; background:url(x)')).toBe(false);
+        expect(isValidHexColor(null)).toBe(false);
+    });
+});
+
+describe('applyBrandCssVariables', () => {
+    afterEach(() => {
+        document.documentElement.removeAttribute('style');
+    });
+
+    it('sets brand variables for a valid hex and clears them otherwise', () => {
+        applyBrandCssVariables('#fde');
+        const style = document.documentElement.style;
+        expect(style.getPropertyValue('--brand-primary')).toBe('#ffddee');
+        expect(style.getPropertyValue('--color-primary')).toBe('#ffddee');
+        expect(style.getPropertyValue('--brand-primary-fg')).toBe('#000000');
+
+        applyBrandCssVariables('not-a-color');
+        expect(style.getPropertyValue('--brand-primary')).toBe('');
+        expect(style.getPropertyValue('--color-primary')).toBe('');
     });
 });

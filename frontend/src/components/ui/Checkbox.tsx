@@ -6,19 +6,22 @@ export function Checkbox({
     onChange,
     label,
     className = '',
+    disabled = false,
 }: {
     checked: boolean;
     onChange: (e: ChangeEvent<HTMLInputElement>) => void;
     label?: ReactNode;
     className?: string;
+    disabled?: boolean;
 }) {
     return (
-        <label className={`flex items-center gap-3 cursor-pointer group ${className}`}>
+        <label className={`flex items-center gap-3 group ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'} ${className}`}>
             <div className="relative flex items-center">
                 <input
                     type="checkbox"
                     className="peer sr-only"
                     checked={checked}
+                    disabled={disabled}
                     onChange={onChange}
                 />
                 <div
@@ -33,7 +36,7 @@ export function Checkbox({
                     <Check className={`w-3.5 h-3.5 text-white transition-all duration-200 stroke-[3px] ${checked ? 'scale-100 opacity-100' : 'scale-50 opacity-0'}`} />
                 </div>
             </div>
-            {label && <span className="text-white font-medium select-none">{label}</span>}
+            {label && <span className="text-white font-medium select-none text-sm">{label}</span>}
         </label>
     );
 }

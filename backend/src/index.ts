@@ -1,5 +1,6 @@
 import express, { Request, Response, RequestHandler, NextFunction } from 'express';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
+import compression from 'compression';
 
 
 import jwt from 'jsonwebtoken';
@@ -40,7 +41,7 @@ import {
     getBlockedFilenameReason,
     getUploadBlocklist,
 } from './lib/uploadValidation';
-import { buildContentSecurityPolicy, parseExtraConnectOriginsFromEnv } from './lib/cspPolicy';
+import { buildContentSecurityPolicy, parseExtraConnectOriginsFromEnv, sanitizeFrameAncestors } from './lib/cspPolicy';
 import {
     extractOidcGroups,
     resolveSsoAdminFromGroups,
@@ -57,9 +58,83 @@ import {
     type PrezipType,
 } from './lib/sharePrezip';
 import { evaluateShareOwnership } from './lib/shareOwnership';
+import {
+    PREZIP_DEBOUNCE_MS,
+    cancelScheduledZipRebuild,
+    markShareZipStale,
+    scheduleDebouncedZipRebuild,
+} from './lib/zipInvalidation';
+import { isBlindDropShare, denyBlindDropPublic } from './lib/blindDrop';
+import { assertLiveOrDraft, resolveCapabilityPatch } from './lib/shareMutationPolicy';
+import { runDataMigration } from './lib/schemaMigrations';
+import { resolveShareId as resolveShareIdWith, resolveReverseShareId, type Queryable } from './lib/shareResolve';
+import { REVERSE_TO_SHARES_MIGRATION_ID, migrateReverseSharesToShares } from './lib/reverseMigration';
+import { processPendingDeletions } from './lib/pendingDeletions';
+import {
+    splitPathSegments,
+    resolveVirtualFilePath,
+    sanitizeZipEntryPath,
+    uniqueZipEntryName,
+    buildFolderPath,
+    type FolderRow,
+} from './lib/shareFolders';
+import { enqueuePaths } from './lib/pendingDeletions';
+import { extractShareToken, issueShareToken, verifyShareToken } from './lib/shareTokens';
+import { canAccessUploadStatus } from './lib/uploadStatusAccess';
+import { parseWebhookAllowlist } from './lib/webhookSecurity';
+import {
+    computeExtendedExpiry,
+    hashExtendToken,
+    issueExtendToken,
+    verifyExtendToken,
+} from './lib/extendTokens';
+import {
+    dispatchShareNotification,
+    recordFirstDownload,
+    recordFirstView,
+    type NotifyDeps,
+} from './lib/shareNotifications';
+import { initUploadPostProcess, requeueStaleScans, setUploadScanCompleteHandler } from './lib/uploadPostProcess';
+import { createMediaPostProcessor, processImageMedia } from './lib/mediaPostProcess';
+import {
+    generateThumbnailWithMeta,
+    getAllThumbnailPaths,
+    getThumbnailPath,
+    isThumbnailableFile,
+    parseThumbnailSize,
+} from './lib/thumbnails';
+import {
+    getInlineContentType,
+    isRangeStreamableMime,
+    resolveEffectiveViewMode,
+} from './lib/mediaPolicy';
+import { createTusServer, tusMiddleware } from './lib/tusUpload';
+/** Local mirrors of @nexoshare/shared — keeps tsc rootDir inside backend/. */
+type ScanStatus = 'pending' | 'scanning' | 'clean' | 'infected' | 'failed';
+type UploadStatusResponse = { status: ScanStatus };
+import {
+    isValidSlug,
+    slugInvalidReason,
+    normalizeSlugInput,
+    generateReadableSlug,
+    SLUG_MAX_LENGTH,
+    SLUG_REASON_MESSAGES,
+} from './lib/readableSlug';
+import {
+    DEFAULT_ADMIN_PRESETS,
+    DEFAULT_SHARE_DEFAULTS,
+    ShareDefaultsPolicySchema,
+    SharePresetsListSchema,
+    normalizeAdminPresets,
+    normalizeShareDefaults,
+    normalizeUserPresets,
+    resolveEffectiveSharePolicy,
+} from './lib/sharePresets';
 
 /** Directories under UPLOAD_DIR that are not share folders. */
 const UPLOAD_SYSTEM_DIRS = new Set(['temp', 'system', 'guest_uploads', 'share_zips']);
+/** Per-share subdirectory for generated thumbnails (never served statically). */
+const SHARE_THUMBS_DIRNAME = 'thumbs';
 
 /** Valid bcrypt hash used only to equalize login timing when the user does not exist. */
 let loginTimingDummyHashPromise: Promise<string> | null = null;
@@ -122,9 +197,12 @@ const reverseShareSchema = z.object({
     expirationUnit: z.string().optional(),
     password: z.string().max(255).optional(),
     notify: z.boolean(),
+    notifyExpiry: z.boolean().optional(),
     sendEmailTo: z.string().max(2000).optional().or(z.literal('')),
+    message: z.string().max(5000).optional(),
     thankYouMessage: z.string().max(1000).optional(),
-    customSlug: z.string().max(50).optional()
+    customSlug: z.string().max(SLUG_MAX_LENGTH).optional(),
+    presetId: z.string().max(64).optional(),
 });
 
 const shareCreateSchema = z.object({
@@ -133,7 +211,7 @@ const shareCreateSchema = z.object({
     expiration: z.string().regex(/^\d+$/, 'Expiration must be a number').optional(),
     recipients: z.string().max(2000).optional(),
     message: z.string().max(5000).optional(),
-    customSlug: z.string().max(50).optional()
+    customSlug: z.string().max(SLUG_MAX_LENGTH).optional()
 });
 
 const userCreateSchema = z.object({
@@ -179,12 +257,16 @@ const SHARE_ZIPS_DIR = getShareZipsDir(UPLOAD_DIR);
 fs.mkdir(TEMP_DIR, { recursive: true }).catch(() => { });
 fs.mkdir(SYSTEM_DIR, { recursive: true }).catch(() => { });
 fs.mkdir(SHARE_ZIPS_DIR, { recursive: true }).catch(() => { });
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET || JWT_SECRET === 'dev-secret-change-me') {
-    console.error('❌ CRITICAL: JWT_SECRET must be set in environment variables!');
-    console.error('Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
-    process.exit(1);
+function requireJwtSecret(): string {
+    const secret = process.env.JWT_SECRET;
+    if (!secret || secret === 'dev-secret-change-me') {
+        console.error('❌ CRITICAL: JWT_SECRET must be set in environment variables!');
+        console.error('Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
+        process.exit(1);
+    }
+    return secret;
 }
+const JWT_SECRET: string = requireJwtSecret();
 
 fs.mkdir(TEMP_DIR, { recursive: true }).catch(() => { });
 
@@ -336,10 +418,12 @@ cron.schedule('0 * * * *', async () => {
     const client = await pool.connect();
     try {
         // 1. Zoek verlopen shares
-        const res = await client.query(`SELECT id FROM shares WHERE expires_at IS NOT NULL AND expires_at < NOW()`);
+        // Unified reverse shares (allow_recipient_uploads) are excluded: they only stop accepting uploads.
+        const res = await client.query(`SELECT id FROM shares WHERE expires_at IS NOT NULL AND expires_at < NOW() AND COALESCE(allow_recipient_uploads, FALSE) = FALSE`);
 
         for (const row of res.rows) {
             const sharePath = path.join(UPLOAD_DIR, row.id);
+            cancelScheduledZipRebuild(row.id);
             await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', row.id);
             // Verwijder fysieke map
             await fs.rm(sharePath, { recursive: true, force: true }).catch(() => { });
@@ -347,9 +431,9 @@ cron.schedule('0 * * * *', async () => {
         }
 
         // 2. Verwijder uit database (Cascade verwijdert ook de file-records)
-        await client.query(`DELETE FROM shares WHERE expires_at IS NOT NULL AND expires_at < NOW()`);
+        await client.query(`DELETE FROM shares WHERE expires_at IS NOT NULL AND expires_at < NOW() AND COALESCE(allow_recipient_uploads, FALSE) = FALSE`);
 
-        // 3. Reverse shares are explicitly NOT deleted by cron so they only stop accepting uploads.
+        // 3. Reverse shares (legacy table and unified shares with allow_recipient_uploads) are explicitly NOT deleted by cron so they only stop accepting uploads.
 
 
         // 4. Cleanup sso tokens
@@ -364,11 +448,42 @@ cron.schedule('0 * * * *', async () => {
         await cleanupOrphanedShareFiles();
         await cleanupOrphanedShareZips(pool, SHARE_ZIPS_DIR);
 
+        // 7. Verwerk uitgestelde bestandsverwijderingen
+        try {
+            const removed = await processPendingDeletions(pool, safeUnlink);
+            if (removed > 0) console.log(`🗑️ ${removed} pending file deletion(s) processed.`);
+        } catch (pendingErr: any) {
+            console.warn(`⚠️ Pending deletions warning: ${pendingErr.message}`);
+        }
+
+        // 8. Stale async scans (pending/scanning) + abandoned TUS partial uploads
+        try {
+            const requeued = await requeueStaleScans(pool);
+            if (requeued > 0) console.log(`🔁 Re-queued ${requeued} stale upload scan(s).`);
+        } catch (requeueErr: any) {
+            console.warn(`⚠️ Stale scan requeue warning: ${requeueErr.message}`);
+        }
+        try {
+            const expired = await tusServer.cleanUpExpiredUploads();
+            if (expired > 0) console.log(`🗑️ ${expired} expired TUS upload(s) removed.`);
+        } catch (tusErr: any) {
+            console.warn(`⚠️ TUS expiry cleanup warning: ${tusErr.message}`);
+        }
+
         console.log('✅ Opruiming voltooid.');
     } catch (e) {
         console.error('❌ Fout bij opruiming:', e);
     } finally {
         client.release();
+    }
+});
+
+/** Soft-expiry: notify owners ~24h before expires_at (once per cycle via expiration_notified_at). */
+cron.schedule('*/15 * * * *', async () => {
+    try {
+        await processSoftExpiryNotifications();
+    } catch (e: any) {
+        console.error('❌ Soft-expiry cron failed:', e?.message || e);
     }
 });
 
@@ -454,10 +569,33 @@ const cleanupOrphanedShareFiles = async () => {
             if (filesOnDisk.length === 0) continue;
 
             // Haal bekende bestanden voor deze share op uit DB
-            const dbRes = await pool.query('SELECT storage_path FROM files WHERE share_id = $1', [shareId]);
+            const dbRes = await pool.query('SELECT id, storage_path FROM files WHERE share_id = $1', [shareId]);
             const knownFiles = new Set(dbRes.rows.map(row => path.basename(row.storage_path)));
+            const knownIds = new Set(dbRes.rows.map(row => String(row.id)));
 
             for (const file of filesOnDisk) {
+                if (file === SHARE_THUMBS_DIRNAME) {
+                    // Ruim wees-thumbnails op (verwijderde bestanden of verlaten .tmp bestanden)
+                    const thumbsDir = path.join(dirPath, SHARE_THUMBS_DIRNAME);
+                    try {
+                        const thumbEntries = await fs.readdir(thumbsDir);
+                        for (const thumbFile of thumbEntries) {
+                            const match = /^(\d+)(?:\.lg)?\.webp$/.exec(thumbFile);
+                            const isKnownThumb = match && knownIds.has(match[1]);
+                            if (!isKnownThumb) {
+                                const thumbPath = path.join(thumbsDir, thumbFile);
+                                try {
+                                    const stats = await fs.stat(thumbPath);
+                                    if (Date.now() - stats.mtimeMs > 3600000) {
+                                        await fs.unlink(thumbPath).catch(() => { });
+                                        console.log(`🗑️ Wees-thumbnail verwijderd uit share ${shareId}: ${thumbFile}`);
+                                    }
+                                } catch { }
+                            }
+                        }
+                    } catch { }
+                    continue;
+                }
                 if (!knownFiles.has(file)) {
                     const filePath = path.join(dirPath, file);
                     try {
@@ -539,8 +677,14 @@ app.use(cors({
         }
     },
     credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Chunk-Size', 'X-Preview-Stream', 'Accept']
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'HEAD', 'DELETE', 'OPTIONS'],
+    allowedHeaders: [
+        'Content-Type', 'Authorization', 'X-Chunk-Size', 'X-Preview-Stream', 'Accept',
+        // TUS + scoped share tokens
+        'X-Share-Token', 'Tus-Resumable', 'Upload-Length', 'Upload-Offset', 'Upload-Metadata',
+        'Upload-Defer-Length', 'Upload-Concat', 'X-HTTP-Method-Override',
+    ],
+    exposedHeaders: ['Location', 'Upload-Offset', 'Upload-Length', 'Tus-Resumable', 'Tus-Version', 'Tus-Extension', 'Tus-Max-Size', 'X-NexoShare-File-Id'],
 }));
 // --- SECURITY HEADERS MIDDLEWARE ---
 app.use(async (req, res, next) => {
@@ -550,9 +694,18 @@ app.use(async (req, res, next) => {
         res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
 
-    res.setHeader('X-Frame-Options', 'DENY');
+    // Embed route (/embed, /embed/:id) is the ONLY surface that may be framed by third-party sites.
+    // X-Frame-Options: DENY would block every framing attempt, so it is omitted there and
+    // framing is governed solely by CSP frame-ancestors (config.embedFrameAncestors, or env
+    // EMBED_FRAME_ANCESTORS; space/comma-separated origins, `*`, or 'self'. Empty/unset => `*`
+    // so practical embeds work out of the box; admins can restrict to specific origins).
+    // Everything else (app, API, downloads) stays un-frameable.
+    const isEmbedRoute = req.path === '/embed' || req.path.startsWith('/embed/');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (!isEmbedRoute) {
+        res.setHeader('X-Frame-Options', 'DENY');
+    }
 
     try {
         const config = await getConfig();
@@ -562,6 +715,9 @@ app.use(async (req, res, next) => {
                 brandingUrls: [config.logoUrl, config.faviconUrl, config.ssoLogoutUrl],
                 oidcIssuer: config.ssoEnabled ? config.oidcIssuer : undefined,
                 extraConnectOrigins: parseExtraConnectOriginsFromEnv(process.env.CSP_EXTRA_CONNECT_ORIGINS),
+                frameAncestors: isEmbedRoute
+                    ? sanitizeFrameAncestors(config.embedFrameAncestors ?? process.env.EMBED_FRAME_ANCESTORS)
+                    : "'none'",
             })
         );
     } catch {
@@ -569,12 +725,67 @@ app.use(async (req, res, next) => {
             'Content-Security-Policy',
             buildContentSecurityPolicy({
                 extraConnectOrigins: parseExtraConnectOriginsFromEnv(process.env.CSP_EXTRA_CONNECT_ORIGINS),
+                frameAncestors: isEmbedRoute ? sanitizeFrameAncestors(process.env.EMBED_FRAME_ANCESTORS) : "'none'",
             })
         );
     }
 
     next();
 });
+
+// --- TUS resumable uploads (Fase 2 foundation) ---
+// MUST be mounted BEFORE express.json(): tus reads the raw request stream (PATCH bodies are
+// application/offset+octet-stream) and must never be touched by a body parser.
+// Auth/binding hooks live in lib/tusUpload.ts. All file bytes go through TUS; finalize uses tusComplete.
+const TUS_DIR = path.join(TEMP_DIR, 'tus');
+fs.mkdir(TUS_DIR, { recursive: true }).catch(() => { });
+// Real post-processor: ClamAV (recipient uploads fail-closed; owner uploads follow config) → EXIF strip → thumbnail.
+// Lazy references (clamscanInstance, getConfig, ...) are resolved at call time, after startup.
+initUploadPostProcess(
+    pool,
+    createMediaPostProcessor({
+        pool,
+        uploadDir: UPLOAD_DIR,
+        scan: async ({ filePath, displayName, fileSizeBytes, recipient }) => {
+            const config = await getConfig();
+            await scanPathWithClamav({
+                filePath,
+                displayName,
+                fileSizeBytes,
+                config,
+                demoMode: DEMO_MODE,
+                scanContext: recipient ? 'reverse' : 'internal',
+                clamscanInstance,
+                unlink: safeUnlink,
+                messages: recipient ? SCAN_MESSAGES_REVERSE : SCAN_MESSAGES_FINALIZE,
+                scanTimeoutMs: CLAMAV_TIMEOUT_MS,
+            });
+        },
+    })
+);
+/** Late-bound: wired after onShareFilesChanged / logAudit / notify helpers exist. */
+const tusShareCommitHooks: {
+    onShareFileCommitted?: (info: { shareId: string; fileId: string; isRecipient: boolean }) => void | Promise<void>;
+} = {};
+const tusServer = createTusServer({
+    pool,
+    jwtSecret: JWT_SECRET,
+    uploadDir: UPLOAD_DIR,
+    tusDir: TUS_DIR,
+    allowedOrigins: ALLOWED_ORIGINS,
+    getMaxUploadBytes: async () => {
+        const config = await getConfig();
+        return getBytes(config.maxSizeVal || 10, config.maxSizeUnit || 'GB');
+    },
+    sanitizeFilename: (name) => sanitizeFilename(name),
+    getUploadBlocklist: async (audience) => {
+        const config = await getConfig();
+        return getUploadBlocklist(config, audience);
+    },
+    onShareFileCommitted: (info) => tusShareCommitHooks.onShareFileCommitted?.(info),
+});
+app.use(tusMiddleware(tusServer));
+
 app.use(express.json({ limit: '2mb' }));
 // Publiek internet: JSON-body limiet tegen grote JSON-DoS; CORS staat requests zonder Origin toe (o.a. mobile/native tools).
 // Overweeg voor strikt alleen-web: origin null/undefined weigeren, en trust proxy alleen als je reverse proxy correct configureert.
@@ -628,6 +839,8 @@ const passwordResetLimiter = createRateLimiter(60 * 60 * 1000, 3, "Too many rese
 // Verhoogd naar 10.000 om grote bestanden (veel chunks) toe te staan. 10.000 chunks * 50MB = 500GB max per uur.
 const uploadLimiter = createRateLimiter(60 * 60 * 1000, 10000, "Upload request limit reached for this IP.");
 const downloadLimiter = createRateLimiter(60 * 60 * 1000, 100, "Too many downloads. Please try again later.");
+// Dedicated generous limiter for gallery thumbnails so large photo galleries never exhaust download quota.
+const thumbnailLimiter = createRateLimiter(60 * 1000, 600, "Too many thumbnail requests. Please try again shortly.");
 
 // --- Utility Functions ---
 
@@ -847,7 +1060,8 @@ if (DEMO_MODE) {
             };
 
             for (const row of res.rows) {
-                if (activeShareSessions.has(row.id)) continue;
+                // Unified reverse shares keep guest parts under `rev_<id>_` (not in activeShareSessions).
+                if (activeShareSessions.has(row.id) || reverseWithParts.has(row.id)) continue;
                 await deleteFolder(row.id);
             }
             for (const row of resReverse.rows) {
@@ -855,7 +1069,7 @@ if (DEMO_MODE) {
                 await deleteFolder(row.id);
             }
 
-            const skipShareIds = Array.from(activeShareSessions);
+            const skipShareIds = Array.from(new Set([...activeShareSessions, ...reverseWithParts]));
             const skipReverseIds = Array.from(reverseWithParts);
             await client.query(
                 `DELETE FROM shares WHERE created_at < NOW() - ($1::text || ' minutes')::INTERVAL AND NOT (id = ANY($2::text[]))`,
@@ -933,18 +1147,35 @@ async function getConfig() {
             clamavScanInternalShares: false,
             ssoAdminGroups: [] as string[],
             appLocale: process.env.APP_LOCALE || 'en-GB',
-            serverTimezone: process.env.TZ || 'UTC'
+            serverTimezone: process.env.TZ || 'UTC',
+            // Fase 6 feature toggles (admin ConfigTabs)
+            featureLiveShares: true,
+            featureReverseEmbed: true,
+            featureReadableSlugs: true,
+            featureWebhooks: true,
+            featurePresets: true,
+            allowUserPresets: false,
+            allowNeverExpire: true,
+            reverseDefaultMaxSizeVal: 1,
+            reverseDefaultMaxSizeUnit: 'GB',
+            shareDefaults: DEFAULT_SHARE_DEFAULTS,
+            sharePresets: DEFAULT_ADMIN_PRESETS,
         };
 
         let finalConfig: any = defaults;
 
         // Check if DB has data
         if (res && res.rows && res.rows.length > 0) {
+            const rawData = res.rows[0].data || {};
             finalConfig = {
                 ...defaults,
-                ...(res.rows[0].data || {}),
+                ...rawData,
                 setupCompleted: res.rows[0].setup_completed || false
             };
+            finalConfig.shareDefaults = normalizeShareDefaults(rawData.shareDefaults, finalConfig);
+            finalConfig.sharePresets = normalizeAdminPresets(rawData.sharePresets);
+            finalConfig.featurePresets = rawData.featurePresets !== false;
+            finalConfig.allowUserPresets = rawData.allowUserPresets === true;
         }
 
         if (DEMO_MODE) {
@@ -999,13 +1230,169 @@ const generateSecureId = async () => {
     return crypto.randomBytes(Math.ceil(len / 2)).toString('hex').slice(0, len);
 };
 
+/**
+ * Called after every file/folder mutation (the caller already removed the on-disk zip via invalidatePrezip).
+ * Marks the cached zip stale and schedules ONE debounced rebuild. Blind-drop (allow_recipient_uploads) shares
+ * and legacy reverse shares are never prezipped: markShareZipStale reports `skipped` and nothing is scheduled.
+ */
 const triggerPrezip = async (type: PrezipType, id: string) => {
-    const cfg = await getConfig();
-    schedulePrezip(pool, SHARE_ZIPS_DIR, type, id, {
-        zipLevel: cfg.zipLevel,
-        zipNoMedia: cfg.zipNoMedia,
-    });
+    if (type === 'reverse') return; // legacy reverse never prezips
+    const marked = await markShareZipStale(pool, id);
+    if (marked.skipped) return;
+    scheduleDebouncedZipRebuild(
+        id,
+        async (shareId) => {
+            // Re-check at fire time: the share may have been deleted or switched to blind drop meanwhile.
+            const row = await pool.query('SELECT allow_recipient_uploads FROM shares WHERE id = $1', [shareId]);
+            if (row.rows.length === 0 || row.rows[0].allow_recipient_uploads === true) return;
+            const cfg = await getConfig();
+            schedulePrezip(pool, SHARE_ZIPS_DIR, 'share', shareId, {
+                zipLevel: cfg.zipLevel,
+                zipNoMedia: cfg.zipNoMedia,
+            });
+        },
+        PREZIP_DEBOUNCE_MS
+    );
 };
+
+/** True when the request carries a valid session JWT (Authorization bearer or `token` cookie) of the share owner. */
+function requesterOwnsShare(req: any, cookies: Record<string, string>, shareUserId: unknown): boolean {
+    if (shareUserId == null) return false;
+    const authToken = cookies.token || req.headers?.['authorization']?.split(' ')[1];
+    if (!authToken) return false;
+    try {
+        const user = jwt.verify(authToken, JWT_SECRET) as any;
+        return user?.id != null && String(user.id) === String(shareUserId);
+    } catch {
+        return false;
+    }
+}
+
+/** Immediate on-disk zip removal + stale marking + debounced rebuild (forward shares only). */
+const onShareFilesChanged = async (id: string) => {
+    await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
+    await triggerPrezip('share', id);
+};
+
+/** TUS onUploadFinish → ZIP debounce + live audit. Recipient notify waits for a clean scan. */
+tusShareCommitHooks.onShareFileCommitted = async ({ shareId, fileId, isRecipient }) => {
+    void onShareFilesChanged(shareId).catch((e) => console.error('Zip invalidation failed:', e));
+    try {
+        const shareRes = await pool.query(
+            `SELECT id, name, user_id, is_live, allow_recipient_uploads
+             FROM shares WHERE id = $1`,
+            [shareId]
+        );
+        const share = shareRes.rows[0];
+        if (!share) return;
+
+        if (!isRecipient && share.is_live === true) {
+            await logAudit(share.user_id, 'share.live.file_added', 'share', shareId, {} as Request, {
+                fileId,
+                via: 'tus',
+            });
+        }
+    } catch (e) {
+        console.error('TUS share commit side-effects failed:', e);
+    }
+};
+
+/** Notify owners only after ClamAV accepts a recipient upload (not for infected/failed). */
+setUploadScanCompleteHandler(async ({ fileId, status, shareId, isRecipient }) => {
+    if (status !== 'clean' || !isRecipient || !shareId) return;
+    try {
+        const shareRes = await pool.query(
+            `SELECT id, name, user_id, allow_recipient_uploads, webhook_url,
+                    notify_first_view, notify_first_download,
+                    COALESCE(notify_recipient_upload, notify_email, FALSE) AS notify_recipient_upload,
+                    notify_expiry, notify_email
+             FROM shares WHERE id = $1`,
+            [shareId]
+        );
+        const share = shareRes.rows[0];
+        if (!share) return;
+        if (share.notify_email && !share.notify_recipient_upload) {
+            share.notify_recipient_upload = true;
+        }
+        await dispatchShareNotification(makeNotifyDeps(), share, 'recipient_upload', {
+            fileCount: 1,
+            detailHtml: `<p>There is a new file uploaded via your public link <strong>${String(share.name || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')}</strong>.</p>`,
+        });
+    } catch (e) {
+        console.error('Recipient-upload notify after clean scan failed:', e);
+    }
+});
+
+/**
+ * Classic (non-TUS) finalize: files are ClamAV-scanned inline and inserted as 'clean', so they never
+ * pass through the async post-processor. Strip EXIF (awaited, so no un-stripped copy is downloadable)
+ * and generate thumbnails (fire-and-forget; the thumbnail route also generates lazily).
+ */
+async function postProcessClassicShareMedia(shareId: string, stripExif: boolean): Promise<void> {
+    const res = await pool.query(`SELECT id, storage_path, original_name, mime_type FROM files WHERE share_id = $1 ORDER BY id`, [shareId]);
+    const media = (res.rows as any[]).filter((r) => r.storage_path && isThumbnailableFile(r.mime_type, r.original_name));
+    if (stripExif) {
+        for (const r of media) {
+            await processImageMedia(
+                pool,
+                UPLOAD_DIR,
+                { id: r.id, shareId, storagePath: r.storage_path, mimeType: r.mime_type, originalName: r.original_name },
+                { stripExif: true, thumbnail: false }
+            );
+        }
+    }
+    void (async () => {
+        for (const r of media) {
+            const thumb = await generateThumbnailWithMeta(r.storage_path, getThumbnailPath(UPLOAD_DIR, shareId, r.id)).catch(() => ({ ok: false as const }));
+            if (thumb.ok) {
+                await pool.query(
+                    `UPDATE files SET media_width = COALESCE(media_width, $1), media_height = COALESCE(media_height, $2) WHERE id = $3`,
+                    [thumb.width, thumb.height, r.id]
+                ).catch(() => { });
+            }
+        }
+    })();
+}
+
+async function computeShareEffectiveViewMode(shareId: string, viewMode: string | null | undefined) {
+    if (viewMode === 'list' || viewMode === 'gallery') return viewMode;
+    const r = await pool.query(`SELECT mime_type FROM files WHERE share_id = $1`, [shareId]);
+    return resolveEffectiveViewMode(viewMode, r.rows);
+}
+
+/** Public/owner file list with virtual path reconstructed from share_folders. */
+async function listShareFilesForClient(shareId: string) {
+    const filesRes = await pool.query(
+        `SELECT id, original_name, size, mime_type, folder_id, scan_status, media_width, media_height
+         FROM files WHERE share_id = $1
+         AND (scan_status IS NULL OR scan_status = 'clean')
+         ORDER BY id`,
+        [shareId]
+    );
+    let folders: FolderRow[] = [];
+    try {
+        folders = (await pool.query(
+            'SELECT id, parent_folder_id, name FROM share_folders WHERE share_id = $1',
+            [shareId]
+        )).rows;
+    } catch { /* pre-migration */ }
+
+    return filesRes.rows.map((f: any) => {
+        const virtualPath = resolveVirtualFilePath(folders, f.folder_id, f.original_name);
+        return {
+            id: f.id,
+            original_name: virtualPath,
+            size: f.size,
+            mime_type: f.mime_type,
+            folder_id: f.folder_id ?? null,
+            width: f.media_width ?? null,
+            height: f.media_height ?? null,
+        };
+    });
+}
 
 const escapeHtml = (unsafe: string | any) => {
     if (!unsafe || typeof unsafe !== 'string') return "";
@@ -1046,8 +1433,8 @@ const isValidAppUrl = (url: string): boolean => {
 
 const isValidId = (id: string): boolean => {
     if (!id || typeof id !== 'string') return false;
-    // Allow only alphanumeric chars and hyphens/underscores, max length 50
-    return /^[a-zA-Z0-9_\-]+$/.test(id) && id.length <= 50;
+    // Allow only alphanumeric chars and hyphens/underscores, max length 64
+    return /^[a-zA-Z0-9_\-]+$/.test(id) && id.length <= SLUG_MAX_LENGTH;
 };
 
 const isValidEmail = (email: string): boolean => {
@@ -1235,6 +1622,74 @@ async function sendEmail(to: string, subject: string, rawMessage: string, ctaLin
     }
 }
 
+function makeNotifyDeps(req?: Request): NotifyDeps {
+    return {
+        pool,
+        sendEmail,
+        logAudit: async (userId, action, resourceType, resourceId, r, details) => {
+            await logAudit(userId, action, resourceType, resourceId, (r as Request) || (req as Request) || ({} as Request), details);
+        },
+        getBaseUrl: (r) => {
+            // Sync fallback; callers that need config.appUrl should pass it via extendUrl.
+            return getBaseUrl({}, (r as Request) || req);
+        },
+        req,
+    };
+}
+
+async function processSoftExpiryNotifications(): Promise<void> {
+    const rows = await pool.query(
+        `SELECT id, name, user_id, expires_at, webhook_url, notify_expiry, notify_first_view,
+                notify_first_download, notify_recipient_upload
+         FROM shares
+         WHERE expires_at IS NOT NULL
+           AND expires_at > NOW()
+           AND expires_at <= NOW() + INTERVAL '24 hours'
+           AND expiration_notified_at IS NULL`
+    );
+    if (rows.rows.length === 0) return;
+
+    const config = await getConfig();
+    const baseUrl = getBaseUrl(config);
+    const deps: NotifyDeps = {
+        ...makeNotifyDeps(),
+        getBaseUrl: () => baseUrl,
+    };
+
+    for (const share of rows.rows) {
+        try {
+            const issued = issueExtendToken();
+            const claim = await pool.query(
+                `UPDATE shares
+                 SET extend_token_hash = $1,
+                     extend_token_expires_at = $2
+                 WHERE id = $3 AND expiration_notified_at IS NULL
+                 RETURNING id`,
+                [issued.tokenHash, issued.expiresAt, share.id]
+            );
+            if (claim.rows.length === 0) continue;
+
+            const extendUrl = `${baseUrl}/extend/${issued.token}`;
+            const when = share.expires_at ? new Date(share.expires_at).toUTCString() : 'soon';
+            await dispatchShareNotification(deps, share, 'expiry_soon', {
+                extendUrl,
+                detailHtml: `<p>Your share <strong>${String(share.name || 'Share')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')}</strong> expires on <strong>${when}</strong>.</p>
+                    <p>Use the button below to extend it by 7 days. This link will not extend the share until you confirm.</p>`,
+            });
+            await pool.query(
+                `UPDATE shares SET expiration_notified_at = NOW() WHERE id = $1 AND expiration_notified_at IS NULL`,
+                [share.id]
+            );
+            console.log(`⏳ Soft-expiry notice sent for share ${share.id}`);
+        } catch (e: any) {
+            console.error(`Soft-expiry notice failed for ${share.id}:`, e?.message || e);
+        }
+    }
+}
+
 // --- Audit Logging ---
 const logAudit = async (
     userId: number | null,
@@ -1283,6 +1738,12 @@ const authenticateToken: RequestHandler = (req, res, next) => {
     jwt.verify(token, JWT_SECRET, (err: any, decoded: any) => {
         // 401 (not 403): invalid/expired session should trigger client logout; 403 is for insufficient privileges.
         if (err) { res.status(401).json({ error: 'Invalid token' }); return; }
+        // Reject share-scoped / legacy JWTs that lack a numeric user id (session shape only).
+        const id = decoded?.id;
+        if (typeof id !== 'number' || !Number.isFinite(id)) {
+            res.status(401).json({ error: 'Invalid token' });
+            return;
+        }
         (req as AuthRequest).user = decoded as JWTPayload;
         next();
     });
@@ -1369,24 +1830,85 @@ const checkUploadLimits: RequestHandler = (req, res, next) => {
         });
 };
 
-const RESERVED_SLUGS = ['api', 'admin', 'config', 's', 'r', 'login', 'reset-password'];
+// isValidSlug / RESERVED_SLUGS live in ./lib/readableSlug (max length 64).
 
-const isValidSlug = (slug: string): boolean => {
-    if (!slug || typeof slug !== 'string') return false;
-    if (slug.length < 3 || slug.length > 50) return false; // Minimaal 3 karakters
-    if (RESERVED_SLUGS.includes(slug.toLowerCase())) return false;
-
-    // ALLEEN letters, cijfers en koppeltekens/underscores toegestaan
-    if (!/^[a-zA-Z0-9-_]+$/.test(slug)) return false;
-
-    // Mag niet beginnen of eindigen met een speciaal teken
-    if (/^[-_]|[-_]$/.test(slug)) return false;
-
-    // Geen dubbele speciale tekens (zoals -- of __)
-    if (/[-_]{2,}/.test(slug)) return false;
-
-    return true;
+/** True when the slug is already used by a share, a legacy reverse share or a share id alias. */
+const isSlugTaken = async (slug: string): Promise<boolean> => {
+    const r = await pool.query(
+        `SELECT 1 FROM shares WHERE id = $1
+         UNION ALL SELECT 1 FROM reverse_shares WHERE id = $1
+         UNION ALL SELECT 1 FROM share_id_aliases WHERE alias_id = $1
+         LIMIT 1`,
+        [slug]
+    );
+    return r.rows.length > 0;
 };
+
+/** Canonical share id from `shares` or `share_id_aliases` (null when unknown). */
+async function resolveShareId(id: string): Promise<string | null> {
+    return resolveShareIdWith(pool, id);
+}
+
+/**
+ * Target of the public reverse (guest upload) API.
+ * - `share`: unified share with allow_recipient_uploads (canonical id, alias resolved)
+ * - `legacy`: row still in `reverse_shares` (migration not applied yet)
+ * `row` is normalised: id, user_id, name, password_hash, expires_at, max_size, notify_email, thank_you_message.
+ */
+type ReverseTarget = { kind: 'share' | 'legacy'; id: string; row: any };
+
+async function loadReverseTarget(db: Queryable, publicId: string): Promise<ReverseTarget | null> {
+    const canonical = await resolveReverseShareId(db, publicId);
+    if (canonical) {
+        const r = await db.query(
+            `SELECT id, user_id, name, message, password_hash, expires_at, recipient_max_total AS max_size,
+                    recipient_max_file_size, notify_email, thank_you_message
+             FROM shares WHERE id = $1 AND allow_recipient_uploads = TRUE`,
+            [canonical]
+        );
+        if (r.rows.length > 0) return { kind: 'share', id: canonical, row: r.rows[0] };
+    }
+    const legacy = await db.query(
+        `SELECT id, user_id, name, password_hash, expires_at, max_size, notify_email, thank_you_message
+         FROM reverse_shares WHERE id = $1`,
+        [publicId]
+    );
+    if (legacy.rows.length > 0) return { kind: 'legacy', id: String(legacy.rows[0].id), row: legacy.rows[0] };
+    return null;
+}
+
+/** Bytes already received from recipients for a reverse target (rejected scans excluded). */
+async function getReverseTargetUsage(db: Queryable, target: ReverseTarget): Promise<number> {
+    const r = target.kind === 'share'
+        ? await db.query(
+            `SELECT COALESCE(SUM(size), 0) AS used FROM files
+             WHERE share_id = $1 AND uploaded_by_recipient = TRUE
+               AND COALESCE(scan_status, 'clean') NOT IN ('infected', 'failed')`,
+            [target.id]
+        )
+        : await db.query(
+            `SELECT COALESCE(SUM(size), 0) AS used FROM files
+             WHERE reverse_share_id = $1
+               AND COALESCE(scan_status, 'clean') NOT IN ('infected', 'failed')`,
+            [target.id]
+        );
+    return parseInt(String(r.rows[0]?.used ?? 0), 10) || 0;
+}
+
+/** Prezip bucket for a reverse target (unified shares live in `shares`). */
+const reversePrezipType = (target: ReverseTarget): PrezipType => (target.kind === 'share' ? 'share' : 'reverse');
+
+/** Owner-scoped file lookup across unified shares and legacy reverse_shares (clean only). */
+const OWNER_REVERSE_FILE_SQL = `
+    SELECT f.storage_path, f.original_name FROM files f
+    JOIN shares s ON f.share_id = s.id
+    WHERE f.id = $1 AND s.user_id = $2 AND s.allow_recipient_uploads = TRUE
+      AND (f.scan_status IS NULL OR f.scan_status = 'clean')
+    UNION ALL
+    SELECT f.storage_path, f.original_name FROM files f
+    JOIN reverse_shares r ON f.reverse_share_id = r.id
+    WHERE f.id = $1 AND r.user_id = $2
+      AND (f.scan_status IS NULL OR f.scan_status = 'clean')`;
 
 const handleUploadId: RequestHandler = async (req, res, next) => {
     const authReq = req as AuthRequest;
@@ -1403,8 +1925,7 @@ const handleUploadId: RequestHandler = async (req, res, next) => {
         // Check of slug al bestaat, TENZIJ we een bestaande share updaten
         const currentId = authReq.params.id;
         if (!currentId || currentId !== slug) {
-            const check = await pool.query('SELECT id FROM shares WHERE id = $1', [slug]);
-            if (check.rows.length > 0) {
+            if (await isSlugTaken(slug)) {
                 return res.status(409).json({ error: 'Link is already in use.' });
             }
         }
@@ -1511,6 +2032,34 @@ const uploadSystem = multer({
 const apiRouter = express.Router();
 
 // --- ROUTES ---
+
+// UPLOAD STATUS POLL (blind-drop safe)
+// Returns ONLY `{ status }`. Never leaks name/path/size/listings. Any failure is a uniform 403.
+apiRouter.get('/uploads/:fileId/status', uploadLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const deny = () => res.status(403).json({ error: 'Forbidden' });
+
+    const token = verifyShareToken(extractShareToken(req.headers), JWT_SECRET);
+    if (!token || token.scope !== 'upload') return deny();
+
+    const fileId = req.params.fileId;
+    if (!/^\d{1,18}$/.test(fileId)) return deny();
+
+    try {
+        const result = await pool.query(
+            `SELECT share_id, scan_status, uploaded_by_recipient, upload_token_jti FROM files WHERE id = $1`,
+            [fileId]
+        );
+        const row = result.rows[0];
+        if (!row || !canAccessUploadStatus(token, fileId, row)) return deny();
+
+        const body: UploadStatusResponse = { status: (row.scan_status || 'clean') as ScanStatus };
+        return res.json(body);
+    } catch (e) {
+        console.error('Upload status error:', e);
+        return res.status(500).json({ error: 'Server error' });
+    }
+});
 
 // AUTH - LOGIN (Met Rate Limiter & Generic Error)
 apiRouter.post('/auth/login', loginLimiter, async (req, res) => {
@@ -2024,7 +2573,7 @@ apiRouter.post('/auth/password-reset/request', passwordResetLimiter, async (req,
 
         // Geef 'req' mee aan de functie
         const baseUrl = getBaseUrl(config, req);
-        if (!baseUrl) return res.status(500).json({ error: 'Server URL niet geconfigureerd' });
+        if (!baseUrl) return res.status(500).json({ error: 'Server URL is not configured' });
 
         const resetUrl = `${baseUrl}/reset-password?token=${token}`;
 
@@ -2151,8 +2700,47 @@ apiRouter.get('/utils/generate-id', authenticateToken, async (req, res) => {
     }
 
     const safeLength = Math.min(Math.max(length, 8), 64);
+
+    if (url.searchParams.get('style') === 'readable') {
+        const cfg = await getConfig();
+        if (cfg.featureReadableSlugs === false) {
+            return res.status(403).json({ error: 'Readable links are disabled by the administrator.' });
+        }
+        try {
+            for (let attempt = 0; attempt < 10; attempt++) {
+                const candidate = generateReadableSlug();
+                if (isValidSlug(candidate) && !(await isSlugTaken(candidate))) {
+                    return res.json({ id: candidate });
+                }
+            }
+            return res.status(503).json({ error: 'Could not generate a free readable link. Try again.' });
+        } catch (e) {
+            console.error(e);
+            return res.status(500).json({ error: 'Generation failed' });
+        }
+    }
+
     const id = crypto.randomBytes(Math.ceil(safeLength / 2)).toString('hex').slice(0, safeLength);
     res.json({ id });
+});
+
+// Slug availability check (shares + reverse_shares + reserved). Input is normalized first.
+apiRouter.get('/utils/check-slug', authenticateToken, async (req, res) => {
+    try {
+        const raw = typeof req.query.slug === 'string' ? req.query.slug : '';
+        const slug = normalizeSlugInput(raw);
+        const invalid = slugInvalidReason(slug);
+        if (invalid) {
+            return res.json({ slug, available: false, valid: false, reason: SLUG_REASON_MESSAGES[invalid] });
+        }
+        if (await isSlugTaken(slug)) {
+            return res.json({ slug, available: false, valid: true, reason: SLUG_REASON_MESSAGES.taken });
+        }
+        res.json({ slug, available: true, valid: true });
+    } catch (e) {
+        console.error(e);
+        res.status(500).json({ error: 'Check failed' });
+    }
 });
 apiRouter.get('/utils/qr', authenticateToken, async (req, res) => {
     try {
@@ -2457,6 +3045,25 @@ apiRouter.get('/config', async (req, res) => {
             chunkSizeVal: config.chunkSizeVal,
             chunkSizeUnit: config.chunkSizeUnit,
             shareIdLength: config.shareIdLength,
+            defaultExpirationVal: config.defaultExpirationVal,
+            defaultExpirationUnit: config.defaultExpirationUnit,
+            maxExpirationVal: config.maxExpirationVal,
+            maxExpirationUnit: config.maxExpirationUnit,
+            allowNeverExpire: config.allowNeverExpire !== false,
+            reverseDefaultMaxSizeVal: config.reverseDefaultMaxSizeVal ?? 1,
+            reverseDefaultMaxSizeUnit: config.reverseDefaultMaxSizeUnit || 'GB',
+            // Feature toggles (clients hide disabled capabilities)
+            // Live is always-on for outbound shares; kept true for older clients that still read the flag.
+            featureLiveShares: true,
+            featureReverseEmbed: config.featureReverseEmbed !== false,
+            featureReadableSlugs: config.featureReadableSlugs !== false,
+            featureWebhooks: config.featureWebhooks !== false,
+            featurePresets: config.featurePresets !== false,
+            allowUserPresets: config.allowUserPresets === true,
+            // Kill-switch: DISABLE_SILURUS_PREVIEW=1 (or NEXOSHARE_DISABLE_SILURUS_PREVIEW=1) → Office preview message+download, no rebuild.
+            disableSilurusPreview:
+                process.env.DISABLE_SILURUS_PREVIEW === '1' ||
+                process.env.NEXOSHARE_DISABLE_SILURUS_PREVIEW === '1',
             // Voeg deze regels toe zodat de login pagina weet wat mag:
             allowPasskeys: config.allowPasskeys,
             allowPasswordReset: config.allowPasswordReset,
@@ -2468,6 +3075,8 @@ apiRouter.get('/config', async (req, res) => {
 
         const authConfig = {
             ...publicConfig,
+            shareDefaults: normalizeShareDefaults(config.shareDefaults, config),
+            sharePresets: normalizeAdminPresets(config.sharePresets),
             clamavEnabled: !!clamscanInstance,
             clamavMustScan: isClamavScanEnforcedForApi(config),
             clamavScanInternalShares: !!config.clamavScanInternalShares || DEMO_MODE,
@@ -2565,6 +3174,51 @@ apiRouter.put('/config', async (req, res) => {
 
         // MERGE: Start with current config to prevent data loss of missing fields
         const finalConfig = { ...currentConfig, ...newConfig };
+        // Custom accent colours removed — keep the fixed default theme only.
+        delete (finalConfig as any).brandPrimary;
+
+        // Validate & normalize share defaults and presets when provided
+        if (newConfig.shareDefaults !== undefined) {
+            const parsedDefaults = ShareDefaultsPolicySchema.safeParse(newConfig.shareDefaults);
+            if (!parsedDefaults.success) {
+                return res.status(400).json({ error: parsedDefaults.error.issues[0]?.message || 'Invalid shareDefaults' });
+            }
+            finalConfig.shareDefaults = normalizeShareDefaults(parsedDefaults.data);
+            // Keep legacy top-level expiry/reverse defaults in sync with shareDefaults
+            if (finalConfig.shareDefaults.values.expirationVal !== undefined) {
+                finalConfig.defaultExpirationVal = finalConfig.shareDefaults.values.expirationVal;
+            }
+            if (finalConfig.shareDefaults.values.expirationUnit !== undefined) {
+                finalConfig.defaultExpirationUnit = finalConfig.shareDefaults.values.expirationUnit;
+            }
+            if (finalConfig.shareDefaults.values.reverseMaxSizeVal !== undefined) {
+                finalConfig.reverseDefaultMaxSizeVal = finalConfig.shareDefaults.values.reverseMaxSizeVal;
+            }
+            if (finalConfig.shareDefaults.values.reverseMaxSizeUnit !== undefined) {
+                finalConfig.reverseDefaultMaxSizeUnit = finalConfig.shareDefaults.values.reverseMaxSizeUnit;
+            }
+        } else if (
+            newConfig.defaultExpirationVal !== undefined ||
+            newConfig.defaultExpirationUnit !== undefined ||
+            newConfig.reverseDefaultMaxSizeVal !== undefined ||
+            newConfig.reverseDefaultMaxSizeUnit !== undefined
+        ) {
+            const synced = normalizeShareDefaults(finalConfig.shareDefaults, finalConfig);
+            if (newConfig.defaultExpirationVal !== undefined) synced.values.expirationVal = Number(newConfig.defaultExpirationVal) || 0;
+            if (newConfig.defaultExpirationUnit !== undefined) synced.values.expirationUnit = newConfig.defaultExpirationUnit;
+            if (newConfig.reverseDefaultMaxSizeVal !== undefined) synced.values.reverseMaxSizeVal = Math.max(1, Number(newConfig.reverseDefaultMaxSizeVal) || 1);
+            if (newConfig.reverseDefaultMaxSizeUnit !== undefined) synced.values.reverseMaxSizeUnit = newConfig.reverseDefaultMaxSizeUnit;
+            finalConfig.shareDefaults = synced;
+        }
+        if (newConfig.sharePresets !== undefined) {
+            const parsedPresets = SharePresetsListSchema.safeParse(newConfig.sharePresets);
+            if (!parsedPresets.success) {
+                return res.status(400).json({ error: parsedPresets.error.issues[0]?.message || 'Invalid sharePresets' });
+            }
+            finalConfig.sharePresets = parsedPresets.data;
+        }
+        finalConfig.featurePresets = finalConfig.featurePresets !== false;
+        finalConfig.allowUserPresets = finalConfig.allowUserPresets === true;
 
         // Secrets Handling: Restore if empty/masked
         if (!newConfig.smtpPass || newConfig.smtpPass === '********') {
@@ -3059,6 +3713,45 @@ apiRouter.delete('/contacts/:id', authenticateToken, async (req, res) => {
     res.json({ success: true });
 });
 
+// USER PERSONAL PRESETS (only editable when admin enables featurePresets & allowUserPresets)
+apiRouter.get('/users/me/presets', authenticateToken, async (req, res) => {
+    const authReq = req as AuthRequest;
+    try {
+        const config = await getConfig();
+        const r = await pool.query('SELECT presets FROM users WHERE id = $1', [authReq.user!.id]);
+        const presets = normalizeUserPresets(r.rows[0]?.presets);
+        res.json({
+            presets,
+            featurePresets: config.featurePresets !== false,
+            allowUserPresets: config.allowUserPresets === true,
+        });
+    } catch (e: any) {
+        console.error('Get user presets failed:', e);
+        res.status(500).json({ error: 'Could not load presets' });
+    }
+});
+
+apiRouter.put('/users/me/presets', authenticateToken, async (req, res) => {
+    const authReq = req as AuthRequest;
+    try {
+        const config = await getConfig();
+        if (DEMO_MODE) return res.status(403).json({ error: 'Disabled in demo mode.' });
+        if (config.featurePresets === false || config.allowUserPresets !== true) {
+            return res.status(403).json({ error: 'Personal presets are disabled by the administrator.' });
+        }
+        const parsed = SharePresetsListSchema.safeParse(req.body?.presets);
+        if (!parsed.success) {
+            return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid presets payload' });
+        }
+        const clean = normalizeUserPresets(parsed.data);
+        await pool.query('UPDATE users SET presets = $1::jsonb WHERE id = $2', [JSON.stringify(clean), authReq.user!.id]);
+        res.json({ success: true, presets: clean });
+    } catch (e: any) {
+        console.error('Save user presets failed:', e);
+        res.status(500).json({ error: 'Could not save presets' });
+    }
+});
+
 // CHUNKED UPLOAD ROUTES
 
 // STAP 1: Initialiseer de upload (Metadata Save)
@@ -3066,11 +3759,21 @@ apiRouter.post('/shares/init', authenticateToken, uploadLimiter, handleUploadId,
     const client = await pool.connect();
     const authReq = req as AuthRequest;
     try {
-        const { name, expirationVal, expirationUnit, recipients, message, password, maxDownloads } = authReq.body;
+        const { name, expirationVal, expirationUnit, recipients, message, password, maxDownloads, presetId } = authReq.body;
         const shareId = authReq.uploadId!;
 
-        const passwordHash = password ? await Bun.password.hash(password) : null;
         const config = await getConfig();
+        const globalPolicy = normalizeShareDefaults(config.shareDefaults, config);
+        const adminPresets = config.featurePresets !== false ? normalizeAdminPresets(config.sharePresets) : [];
+        const activeAdminPreset = typeof presetId === 'string'
+            ? adminPresets.find((p) => p.id === presetId && p.enabled !== false && p.kind === 'share') || null
+            : null;
+        const effectivePolicy = resolveEffectiveSharePolicy(globalPolicy, activeAdminPreset);
+
+        if (effectivePolicy.locked.has('requirePassword') && effectivePolicy.values.requirePassword && (!password || !String(password).trim())) {
+            return res.status(400).json({ error: 'A password is required for this share by policy.' });
+        }
+        const passwordHash = password ? await Bun.password.hash(password) : null;
 
         const maxShareBytes = getBytes(config.maxSizeVal || 10, config.maxSizeUnit || 'GB');
         const rawTotal = (authReq.body as any).totalUploadBytes;
@@ -3107,19 +3810,17 @@ apiRouter.post('/shares/init', authenticateToken, uploadLimiter, handleUploadId,
 
         let expiresAt = null;
 
-        // 1. Definiëer unit (standaard uit config als niet meegegeven)
-        let unit = expirationUnit || config.defaultExpirationUnit;
-
-        let val;
-        // 2. Check of de gebruiker expliciet iets heeft meegestuurd (inclusief 0 of lege string)
-        if (expirationVal !== undefined && expirationVal !== null && expirationVal !== '') {
+        // 1. Resolve expiration (enforcing admin/preset lock when set)
+        let unit = expirationUnit || effectivePolicy.values.expirationUnit || config.defaultExpirationUnit;
+        let val: number;
+        if (effectivePolicy.locked.has('expiration')) {
+            val = Number(effectivePolicy.values.expirationVal ?? config.defaultExpirationVal ?? 1);
+            unit = effectivePolicy.values.expirationUnit || config.defaultExpirationUnit || 'Weeks';
+        } else if (expirationVal !== undefined && expirationVal !== null && expirationVal !== '') {
             val = parseInt(expirationVal);
-
-            // Als parseInt faalt (bijv. lege string ""), maak er expliciet 0 van (Nooit)
             if (isNaN(val)) val = 0;
         } else {
-            // 3. Pas als er ÉCHT niets in het request zit, vallen we terug op de server default
-            val = config.defaultExpirationVal;
+            val = Number(effectivePolicy.values.expirationVal ?? config.defaultExpirationVal ?? 1);
         }
 
         // Check Max Expiration Limiet (als die is ingesteld op > 0)
@@ -3127,7 +3828,6 @@ apiRouter.post('/shares/init', authenticateToken, uploadLimiter, handleUploadId,
             const reqMs = getTimeInMs(val, unit);
             const maxMs = getTimeInMs(config.maxExpirationVal, config.maxExpirationUnit);
             if (reqMs > maxMs) {
-                // Als de gevraagde tijd langer is dan max, cap hem op max
                 val = config.maxExpirationVal;
                 unit = config.maxExpirationUnit;
             }
@@ -3139,8 +3839,88 @@ apiRouter.post('/shares/init', authenticateToken, uploadLimiter, handleUploadId,
         }
 
         try {
-            await client.query(`INSERT INTO shares (id, user_id, name, password_hash, expires_at, recipients, message, max_downloads) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-                [shareId, authReq.user!.id, name || 'Share', passwordHash, expiresAt, recipients, message, maxDownloads || null]);
+            const body = authReq.body as any;
+            const bool = (v: unknown) => v === true || v === 'true';
+            // Outbound shares are always mutable for the owner (is_live). Reverse/blind-drop stays non-live (mutex).
+            let allowRecipientUploads = bool(body.allow_recipient_uploads);
+            let isLive = !allowRecipientUploads;
+            if (allowRecipientUploads && config.featureReverseEmbed === false) {
+                return res.status(403).json({ error: 'Recipient upload / reverse shares are disabled by the administrator.' });
+            }
+            if (isLive && allowRecipientUploads) {
+                return res.status(400).json({ error: 'A share cannot be both live and accept recipient uploads.' });
+            }
+            if (expiresAt === null && config.allowNeverExpire === false) {
+                return res.status(400).json({ error: 'Never-expire shares are disabled. Set an expiry.' });
+            }
+            const stripExif = effectivePolicy.locked.has('strip_exif')
+                ? effectivePolicy.values.strip_exif === true
+                : bool(body.strip_exif);
+            const rawViewMode = effectivePolicy.locked.has('view_mode')
+                ? (effectivePolicy.values.view_mode || 'auto')
+                : (typeof body.view_mode === 'string' ? body.view_mode : (effectivePolicy.values.view_mode || 'auto'));
+            const viewMode = ['auto', 'list', 'gallery'].includes(rawViewMode) ? rawViewMode : 'auto';
+            const finalMaxDownloads = effectivePolicy.locked.has('maxDownloads')
+                ? (effectivePolicy.values.maxDownloads && effectivePolicy.values.maxDownloads > 0 ? effectivePolicy.values.maxDownloads : null)
+                : (maxDownloads && Number(maxDownloads) > 0 ? Number(maxDownloads) : null);
+            const finalMessage = effectivePolicy.locked.has('message')
+                ? (effectivePolicy.values.message || null)
+                : (message || null);
+            let webhookUrl =
+                typeof body.webhook_url === 'string' && body.webhook_url.trim()
+                    ? body.webhook_url.trim().slice(0, 2048)
+                    : null;
+            if (webhookUrl && config.featureWebhooks === false) {
+                return res.status(403).json({ error: 'Webhooks are disabled by the administrator.' });
+            }
+            if (webhookUrl) {
+                try {
+                    const u = new URL(webhookUrl);
+                    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+                        return res.status(400).json({ error: 'Webhook URL must be http or https' });
+                    }
+                    // Early reject obvious loopback unless allowlisted (full anti-rebinding runs at dispatch).
+                    const allow = parseWebhookAllowlist(process.env.WEBHOOK_ALLOWLIST);
+                    const hostOk = allow.length === 0 || allow.includes(u.hostname.toLowerCase());
+                    if (!hostOk) {
+                        return res.status(400).json({ error: 'Webhook host is not in WEBHOOK_ALLOWLIST' });
+                    }
+                } catch {
+                    return res.status(400).json({ error: 'Invalid webhook URL' });
+                }
+            }
+            const notifyFirstView = effectivePolicy.locked.has('notify_first_view')
+                ? effectivePolicy.values.notify_first_view === true
+                : bool(body.notify_first_view);
+            const notifyFirstDownload = effectivePolicy.locked.has('notify_first_download')
+                ? effectivePolicy.values.notify_first_download === true
+                : bool(body.notify_first_download);
+            const notifyRecipientUpload = effectivePolicy.locked.has('notify_recipient_upload')
+                ? effectivePolicy.values.notify_recipient_upload === true
+                : bool(body.notify_recipient_upload);
+            const notifyExpiry = effectivePolicy.locked.has('notify_expiry')
+                ? effectivePolicy.values.notify_expiry !== false
+                : (body.notify_expiry === false || body.notify_expiry === 'false' ? false : true);
+
+            await client.query(
+                `INSERT INTO shares (
+                    id, user_id, name, password_hash, expires_at, recipients, message, max_downloads,
+                    is_live, allow_recipient_uploads, strip_exif, view_mode, webhook_url,
+                    notify_first_view, notify_first_download, notify_recipient_upload, notify_expiry,
+                    notify_email, zip_status
+                 ) VALUES (
+                    $1,$2,$3,$4,$5,$6,$7,$8,
+                    $9,$10,$11,$12,$13,
+                    $14,$15,$16,$17,
+                    $18,$19
+                 )`,
+                [
+                    shareId, authReq.user!.id, name || 'Share', passwordHash, expiresAt, recipients, finalMessage, finalMaxDownloads,
+                    isLive, allowRecipientUploads, stripExif, viewMode, webhookUrl,
+                    notifyFirstView, notifyFirstDownload, notifyRecipientUpload, notifyExpiry,
+                    notifyRecipientUpload, allowRecipientUploads ? 'none' : 'none',
+                ]
+            );
         } catch (err: any) {
             // Check voor Postgres Unique Violation error code (23505)
             if (err.code === '23505') {
@@ -3166,205 +3946,10 @@ apiRouter.post('/shares/init', authenticateToken, uploadLimiter, handleUploadId,
     }
 });
 
-// STAP 2: Upload een chunk (stukje bestand)
-// We zetten de limiet hier ruim (500MB), de echte beperking wordt bepaald door
-// de chunk-grootte die de frontend hanteert (via config) en de Cloudflare limiet.
-const chunkStorage = multer.diskStorage({
-    destination: TEMP_DIR,
-    filename: (req, file, cb) => {
-        // Sla de chunk op met een willekeurige naam
-        cb(null, `chunk_${crypto.randomBytes(8).toString('hex')}`);
-    }
-});
+// Legacy chunk multer storage removed (TUS-only uploads).
 
-// 1. Authenticated Uploads (Alles toegestaan, want gebruiker is vertrouwd)
-const CHUNK_BODY_LIMIT = DEMO_MODE ? getBytes(DEMO_MAX_FILE_MB, 'MB') : 500 * 1024 * 1024;
-
-/** Reject blocked types using logical file name (req.body.fileName), not multer chunk field name. */
-async function rejectBlockedUploadFilename(
-    fileName: unknown,
-    audience: 'user' | 'guest',
-    res: Response,
-    tempChunkPath?: string
-): Promise<boolean> {
-    const config = await getConfig();
-    const blocklist = getUploadBlocklist(config, audience);
-    const safeName = typeof fileName === 'string' ? fileName : '';
-    const reason = getBlockedFilenameReason(safeName, blocklist);
-    if (!reason) return false;
-    if (tempChunkPath) await safeUnlink(tempChunkPath);
-    res.status(400).json({ error: reason });
-    return true;
-}
-
-const chunkUploadAuth = multer({
-    storage: chunkStorage,
-    limits: { fileSize: CHUNK_BODY_LIMIT, files: 1 },
-});
-
-const chunkUploadPublic = multer({
-    storage: chunkStorage,
-    limits: { fileSize: CHUNK_BODY_LIMIT, files: 1 },
-});
-
-apiRouter.post('/shares/:id/chunk', authenticateToken, uploadLimiter, chunkUploadAuth.single('chunk'), async (req, res) => {
-    const { id } = req.params;
-    const authReq = req as AuthRequest;
-
-    // Security: Validate ID format before touching FS
-    if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
-
-    const ownerRes = await pool.query('SELECT user_id FROM shares WHERE id = $1', [id]);
-    const ownership = evaluateShareOwnership(ownerRes.rows[0], authReq.user!.id);
-    if (!ownership.ok) {
-        if (req.file) await safeUnlink(req.file.path);
-        return res.status(ownership.status).json({ error: ownership.error });
-    }
-
-    const { fileName, chunkIndex, fileId, chunkHash } = req.body;
-    if (!isValidId(fileId)) return res.status(400).json({ error: 'Invalid File ID format' });
-
-    if (!req.file) return res.status(400).json({ error: 'No data' });
-
-    if (!isPathUnderDir(TEMP_DIR, req.file.path)) {
-        await safeUnlink(req.file.path);
-        return res.status(400).json({ error: 'Invalid upload path' });
-    }
-
-    // UNIEKE NAAM: Opslaan als .part bestand (één bestand dat groeit)
-    const safeFileName = safeUploadBaseName(fileName);
-    if (!safeFileName) {
-        await safeUnlink(req.file.path);
-        return res.status(400).json({ error: 'Invalid file name' });
-    }
-    if (await rejectBlockedUploadFilename(fileName, 'user', res, req.file.path)) return;
-
-    const partFilePath = path.join(TEMP_DIR, `${id}_${fileId}_${safeFileName}.part`);
-    if (!isResolvedPathInsideDir(TEMP_DIR, partFilePath)) {
-        await safeUnlink(req.file.path);
-        return res.status(400).json({ error: 'Invalid path' });
-    }
-
-    try {
-        const config = await getConfig();
-        const maxBytes = getBytes(config.maxSizeVal || 10, config.maxSizeUnit || 'GB');
-
-        const chunkIdx = parseInt(String(chunkIndex), 10);
-        if (!Number.isFinite(chunkIdx) || chunkIdx < 0) {
-            await safeUnlink(req.file.path);
-            return res.status(400).json({ error: 'Invalid chunk index' });
-        }
-
-        const chunkData = await fs.readFile(req.file.path);
-        const chunkLen = chunkData.length;
-
-        const chunkHashStr = typeof chunkHash === 'string' ? chunkHash : '';
-        if (chunkHashStr) {
-            if (!/^[a-fA-F0-9]{64}$/.test(chunkHashStr)) {
-                await safeUnlink(req.file.path);
-                return res.status(400).json({ error: 'Invalid chunk hash format' });
-            }
-
-            const crypto = await import('crypto');
-            const hash = crypto.createHash('sha256').update(chunkData).digest('hex');
-
-            if (hash !== chunkHashStr.toLowerCase()) {
-                await safeUnlink(req.file.path);
-                return res.status(400).json({ error: 'Chunk hash mismatch - data corruption detected' });
-            }
-        }
-
-        const sizeMap: any = { 'KB': 1024, 'MB': 1024 * 1024, 'GB': 1024 * 1024 * 1024, 'TB': 1024 * 1024 * 1024 * 1024 };
-        const defaultChunkSize = (config.chunkSizeVal || 20) * (sizeMap[config.chunkSizeUnit || 'MB'] || sizeMap['MB']);
-        const chunkSize = parseInt(req.headers['x-chunk-size'] as string) || defaultChunkSize;
-
-        const budget = uploadSessionBudget.get(id);
-        const countedKey = chunkBudgetKey(String(fileId), chunkIdx);
-        let countedSet = uploadSessionCountedChunks.get(id);
-        const alreadyCounted = !!countedSet?.has(countedKey);
-
-        if (budget !== undefined && !alreadyCounted) {
-            const used = uploadSessionBytesUsed.get(id) || 0;
-            if (used + chunkLen > budget) {
-                await safeUnlink(req.file.path);
-                return res.status(413).json({ error: 'Upload exceeds declared session size.' });
-            }
-        } else if (budget === undefined && chunkIdx === 0) {
-            const usageRes = await pool.query('SELECT COALESCE(SUM(size), 0) as total FROM files WHERE share_id = $1', [id]);
-            const currentTotal = parseInt(usageRes.rows[0].total);
-            if (currentTotal + chunkLen > maxBytes) {
-                await safeUnlink(req.file.path);
-                return res.status(413).json({ error: `Share limit exceeded.` });
-            }
-        }
-
-        if (chunkIdx > 0) {
-            try {
-                await fs.access(partFilePath);
-            } catch {
-                await safeUnlink(req.file.path);
-                return res.status(400).json({ error: 'Upload chunk 0 before later chunks for each file.' });
-            }
-        }
-
-        const totalFileSizeRaw = (req.body as any).totalFileSize;
-        const totalFileSize = typeof totalFileSizeRaw === 'number' && Number.isFinite(totalFileSizeRaw)
-            ? totalFileSizeRaw
-            : parseInt(String(totalFileSizeRaw ?? ''), 10);
-
-        if (chunkIdx === 0) {
-            await safeUnlink(partFilePath);
-            if (Number.isFinite(totalFileSize) && totalFileSize > 0 && totalFileSize <= maxBytes) {
-                await fs.writeFile(partFilePath, Buffer.alloc(0));
-                await fs.truncate(partFilePath, totalFileSize);
-            }
-        }
-
-        const offset = chunkIdx * chunkSize;
-        
-        try {
-            // Use write with offset for parallel-safe writes
-            const { createWriteStream } = await import('fs');
-            await new Promise<void>((resolve, reject) => {
-                const stream = createWriteStream(partFilePath, { 
-                    flags: 'r+',
-                    start: offset 
-                });
-                stream.on('error', reject);
-                stream.on('finish', resolve);
-                stream.end(chunkData);
-            });
-        } catch {
-            // File might not exist yet, create with offset
-            const { createWriteStream } = await import('fs');
-            await new Promise<void>((resolve, reject) => {
-                const stream = createWriteStream(partFilePath, { 
-                    flags: 'w',
-                    start: offset 
-                });
-                stream.on('error', reject);
-                stream.on('finish', resolve);
-                stream.end(chunkData);
-            });
-        }
-
-        await safeUnlink(req.file.path);
-
-        if (budget !== undefined && !alreadyCounted) {
-            if (!countedSet) {
-                countedSet = new Set<string>();
-                uploadSessionCountedChunks.set(id, countedSet);
-            }
-            countedSet.add(countedKey);
-            uploadSessionBytesUsed.set(id, (uploadSessionBytesUsed.get(id) || 0) + chunkLen);
-        }
-
-        res.json({ success: true, chunkIndex: chunkIdx, duplicate: alreadyCounted });
-    } catch (e) {
-        if (req.file) await safeUnlink(req.file.path);
-        console.error('Chunk error:', e);
-        res.status(500).json({ error: 'Chunk write failed' });
-    }
+apiRouter.post('/shares/:id/chunk', authenticateToken, uploadLimiter, (_req, res) => {
+  res.status(410).json({ error: 'Legacy upload endpoint removed; use TUS /api/uploads/tus' });
 });
 
 // STAP 3: Finalize (Verplaatsen, Scannen, Database, Email)
@@ -3375,126 +3960,26 @@ apiRouter.post('/shares/:id/finalize', authenticateToken, uploadLimiter, async (
     // Security: Validate ID format
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
 
-    const { files } = req.body;
-    if (!Array.isArray(files)) return res.status(400).json({ error: 'Invalid files data' });
-
+    const { files, tusComplete } = req.body;
     const ownerRes = await pool.query('SELECT user_id FROM shares WHERE id = $1', [id]);
     const ownership = evaluateShareOwnership(ownerRes.rows[0], authReq.user!.id);
     if (!ownership.ok) return res.status(ownership.status).json({ error: ownership.error });
-    
-    // If no files (all cancelled), delete the share and return
-    if (files.length === 0) {
-        clearUploadSessionKeys(id);
-        await unlinkTempPartFilesForShare(id);
-        await pool.query('DELETE FROM shares WHERE id = $1 AND user_id = $2', [id, authReq.user!.id]);
-        return res.json({ success: true, empty: true, shareUrl: null });
-    }
-    
-    for (const f of files) {
-        if (!isValidId(f.fileId)) return res.status(400).json({ error: 'Invalid File ID format' });
-    }
 
-    const client = await pool.connect();
-    const movedStoragePaths: string[] = [];
-    let transactionCommitted = false;
-
-    try {
+    // TUS path: files already inserted by onUploadFinish — only notify + prezip.
+    if (tusComplete === true) {
         const config = await getConfig();
-        try {
-            assertUploadFileNamesAllowed(
-                files.map((f: { fileName?: string; originalName?: string }) => f.fileName || f.originalName || ''),
-                config,
-                'user'
-            );
-        } catch (extErr: any) {
-            await unlinkTempPartFilesForShare(id);
-            return res.status(400).json({ error: extErr.message || 'File type not allowed' });
-        }
-
-        const shareDir = path.join(UPLOAD_DIR, id);
-
-        const checkOwner = await client.query('SELECT user_id FROM shares WHERE id = $1', [id]);
-        if (checkOwner.rows.length === 0) throw new Error('Share not found');
-        if (checkOwner.rows[0].user_id !== authReq.user!.id) throw new Error('Access denied');
-
-        // Idempotent: if a prior finalize committed but the client saw 502/504, return success.
-        const existingFiles = await client.query(
-            'SELECT COUNT(*)::int AS c FROM files WHERE share_id = $1',
-            [id]
-        );
-        if ((existingFiles.rows[0]?.c || 0) >= files.length) {
+        const countRes = await pool.query('SELECT COUNT(*)::int AS c FROM files WHERE share_id = $1', [id]);
+        const fileCount = countRes.rows[0]?.c || 0;
+        if (fileCount === 0) {
             clearUploadSessionKeys(id);
-            await unlinkTempPartFilesForShare(id);
-            return res.json({
-                success: true,
-                shareUrl: `${config.appUrl || 'http://localhost:5173'}/s/${id}`,
-                alreadyFinalized: true,
-                recipientsNotified: false
-            });
+            await pool.query('DELETE FROM shares WHERE id = $1 AND user_id = $2', [id, authReq.user!.id]);
+            return res.json({ success: true, empty: true, shareUrl: null });
         }
 
-        const declaredTotal = files.reduce((acc: number, f: any) => acc + (Number(f.size) || 0), 0);
-        const sessionBudget = uploadSessionBudget.get(id);
-        if (sessionBudget !== undefined && declaredTotal > sessionBudget) {
-            throw new Error('Declared file sizes exceed upload session budget.');
-        }
-
-        await client.query('BEGIN');
-
-        for (const f of files) {
-            const safeFileName = safeUploadBaseName(f.fileName);
-            if (!safeFileName) throw new Error(`Invalid file name for ${f.originalName || 'upload'}`);
-            const safeExtension = path.extname(safeFileName);
-            const finalPath = path.join(shareDir, crypto.randomBytes(8).toString('hex') + safeExtension);
-
-            // Incremental Upload: Bestand is compleet in .part bestand
-            const partPath = path.join(TEMP_DIR, `${id}_${f.fileId}_${safeFileName}.part`);
-            if (!isResolvedPathInsideDir(TEMP_DIR, partPath) || !isResolvedPathInsideDir(path.resolve(UPLOAD_DIR), finalPath)) {
-                throw new Error('Security error: invalid storage path');
-            }
-
-            // Scan the .part first so a timeout/failure leaves chunks retryable.
-            await scanPathWithClamav({
-                filePath: partPath,
-                displayName: f.originalName,
-                fileSizeBytes: f.size,
-                config,
-                demoMode: DEMO_MODE,
-                scanContext: 'internal',
-                clamscanInstance,
-                unlink: safeUnlink,
-                messages: SCAN_MESSAGES_FINALIZE,
-                scanTimeoutMs: CLAMAV_TIMEOUT_MS,
-            });
-
-            try {
-                await fs.rename(partPath, finalPath);
-                movedStoragePaths.push(finalPath);
-            } catch (e: any) {
-                console.error(`Finalize error for`, f.fileName, ':', e);
-                if (e.code === 'ENOENT') {
-                    throw new Error(`Upload incomplete - chunk(s) missing for ${f.originalName}`);
-                }
-                throw new Error(`Upload failed processing ${f.originalName}: ${e.message}`);
-            }
-
-            const safeOriginalName = sanitizeFilename(f.originalName);
-            await client.query(`INSERT INTO files (share_id, filename, original_name, size, mime_type, storage_path) VALUES ($1, $2, $3, $4, $5, $6)`,
-                [id, path.basename(finalPath), safeOriginalName, f.size, f.mimeType, finalPath]);
-        }
-
-        const shareRes = await client.query('SELECT * FROM shares WHERE id = $1', [id]);
+        const shareRes = await pool.query('SELECT * FROM shares WHERE id = $1', [id]);
         const share = shareRes.rows[0];
-
-        await client.query('COMMIT');
-        transactionCommitted = true;
-
-        clearUploadSessionKeys(id);
-        await unlinkTempPartFilesForShare(id);
-
         let recipientsNotified = false;
-        // Emails
-        if (share.recipients) {
+        if (share?.recipients) {
             try {
                 const list = validateAndSplitEmails(share.recipients);
                 const baseUrl = getBaseUrl(config, req);
@@ -3508,37 +3993,29 @@ apiRouter.post('/shares/:id/finalize', authenticateToken, uploadLimiter, async (
                         </div>`, url, 'Download Files');
                     if (sent) recipientsNotified = true;
                 }
-            } catch (mailErr) { console.error("Email failed:", mailErr); }
+            } catch (mailErr) { console.error('Email failed:', mailErr); }
         }
 
-        await logAudit(authReq.user!.id, 'share_created', 'share', id, req, { fileCount: files.length });
-        void triggerPrezip('share', id);
-        res.json({
+        clearUploadSessionKeys(id);
+        await logAudit(authReq.user!.id, 'share_created', 'share', id, req, { fileCount, via: 'tus' });
+        // Per-file share.live.file_added + ZIP debounce already ran in TUS onUploadFinish.
+        void onShareFilesChanged(id).catch((e) => console.error('Zip invalidation failed:', e));
+        return res.json({
             success: true,
             shareUrl: `${config.appUrl || 'http://localhost:5173'}/s/${id}`,
-            recipientsNotified
+            recipientsNotified,
+            effectiveViewMode: await computeShareEffectiveViewMode(id, share?.view_mode),
+            tusComplete: true,
         });
-
-    } catch (e: any) {
-        try { await client.query('ROLLBACK'); } catch { /* noop */ }
-        const msg = e?.message || 'Finalize failed';
-        if (!transactionCommitted) {
-            for (const p of movedStoragePaths) {
-                await safeUnlink(p);
-            }
-            // Keep .part files on retryable scan failures so the client can finalize again.
-            if (!/timed out|try again|unavailable/i.test(msg)) {
-                await unlinkTempPartFilesForShare(id);
-            }
-        }
-        console.error('Finalize error:', e);
-        let status = 500;
-        if (/virus detected|virus in /i.test(msg)) status = 400;
-        else if (/timed out|unavailable|try again/i.test(msg)) status = 503;
-        res.status(status).json({ error: msg });
-    } finally {
-        client.release();
     }
+
+    // Empty cancel still supported without classic chunk merge.
+    if (Array.isArray(files) && files.length === 0) {
+        clearUploadSessionKeys(id);
+        await pool.query('DELETE FROM shares WHERE id = $1 AND user_id = $2', [id, authReq.user!.id]);
+        return res.json({ success: true, empty: true, shareUrl: null });
+    }
+    return res.status(410).json({ error: 'Legacy finalize removed; use TUS then { tusComplete: true }' });
 });
 
 apiRouter.put('/shares/:id', authenticateToken, uploadLimiter, checkUploadLimits, upload.array('files'), handleUploadId, async (req, res) => {
@@ -3555,12 +4032,14 @@ apiRouter.put('/shares/:id', authenticateToken, uploadLimiter, checkUploadLimits
         const { name, expiration, password, customSlug, remove_password, staged_files } = authReq.body; // remove_password en staged_files toegevoegd
         const currentId = authReq.params.id;
 
-        const ownerRes = await client.query('SELECT user_id FROM shares WHERE id = $1', [currentId]);
+        const ownerRes = await client.query('SELECT user_id, is_live, allow_recipient_uploads FROM shares WHERE id = $1', [currentId]);
         const ownership = evaluateShareOwnership(ownerRes.rows[0], authReq.user!.id);
         if (!ownership.ok) {
             await unlinkUploaded();
             return res.status(ownership.status).json({ error: ownership.error });
         }
+        // Backward compatible: owners keep editing non-live shares (My Shares); live shares simply stay fresh.
+        assertLiveOrDraft(ownerRes.rows[0], { allowDraft: true });
 
         // --- SCAN FILES ---
         if (authReq.files) {
@@ -3579,7 +4058,13 @@ apiRouter.put('/shares/:id', authenticateToken, uploadLimiter, checkUploadLimits
                 await unlinkUploaded();
                 return res.status(400).json({ error: 'Invalid characters in link.' });
             }
-            const check = await client.query('SELECT id FROM shares WHERE id = $1', [customSlug]);
+            const check = await client.query(
+                `SELECT 1 FROM shares WHERE id = $1
+                 UNION ALL SELECT 1 FROM reverse_shares WHERE id = $1
+                 UNION ALL SELECT 1 FROM share_id_aliases WHERE alias_id = $1
+                 LIMIT 1`,
+                [customSlug]
+            );
             if (check.rows.length > 0) {
                 await unlinkUploaded();
                 return res.status(409).json({ error: 'Link is already in use' });
@@ -3737,11 +4222,19 @@ apiRouter.put('/shares/:id', authenticateToken, uploadLimiter, checkUploadLimits
         const metaChanged =
             authReq.body.expirationVal !== undefined || authReq.body.maxDownloads !== undefined;
         if (newId !== currentId) {
+            cancelScheduledZipRebuild(currentId);
             await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', currentId);
         }
         if (filesAdded || metaChanged) {
-            await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', newId);
-            void triggerPrezip('share', newId);
+            await onShareFilesChanged(newId);
+        }
+        if (filesAdded) {
+            const liveCheck = await pool.query('SELECT is_live FROM shares WHERE id = $1', [newId]);
+            if (liveCheck.rows[0]?.is_live) {
+                await logAudit(authReq.user!.id, 'share.live.file_added', 'share', newId, req, {
+                    staged: stagedList.length,
+                });
+            }
         }
 
         res.json({ success: true, newId });
@@ -3765,11 +4258,105 @@ apiRouter.put('/shares/:id', authenticateToken, uploadLimiter, checkUploadLimits
     }
 });
 
+// Fase 4B: toggle share capabilities (is_live). Mutex with allow_recipient_uploads is enforced here and by the DB CHECK.
+apiRouter.patch('/shares/:id/capabilities', authenticateToken, uploadLimiter, async (req, res) => {
+    const authReq = req as AuthRequest;
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
+    try {
+        const cfg = await getConfig();
+        const row = await pool.query('SELECT user_id, is_live, allow_recipient_uploads FROM shares WHERE id = $1', [id]);
+        const ownership = evaluateShareOwnership(row.rows[0], authReq.user!.id);
+        if (!ownership.ok) return res.status(ownership.status).json({ error: ownership.error });
+
+        let next;
+        try {
+            next = resolveCapabilityPatch(row.rows[0], authReq.body ?? {});
+        } catch (e: any) {
+            return res.status(e.status || 400).json({ error: e.message });
+        }
+        await pool.query('UPDATE shares SET is_live = $1 WHERE id = $2', [next.is_live, id]);
+        await logAudit(authReq.user!.id, 'share_capabilities_updated', 'share', id, req, { is_live: next.is_live });
+        res.json({ success: true, ...next });
+    } catch (e: any) {
+        console.error('Capabilities update error:', e);
+        res.status(500).json({ error: 'Failed to update capabilities' });
+    }
+});
+
+/** Admin: list all shares (outbound + reverse) for revoke / overview. */
+apiRouter.get('/admin/shares', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const config = await getConfig();
+        const baseUrl = getBaseUrl(config, req);
+        const result = await pool.query(
+            `SELECT s.id, s.user_id, s.name, s.expires_at, s.created_at, s.is_live, s.allow_recipient_uploads,
+                    s.download_count, s.max_downloads, u.email AS owner_email,
+                    (SELECT COUNT(*)::int FROM files f WHERE f.share_id = s.id) AS file_count
+             FROM shares s
+             LEFT JOIN users u ON u.id = s.user_id
+             ORDER BY s.created_at DESC
+             LIMIT 500`
+        );
+        res.json(result.rows.map((r) => ({
+            ...r,
+            url: `${baseUrl}/s/${r.id}`,
+            kind: r.allow_recipient_uploads ? 'reverse' : r.is_live ? 'live' : 'outbound',
+        })));
+    } catch (e: any) {
+        console.error('Admin shares list error:', e);
+        res.status(500).json({ error: 'Failed to list shares' });
+    }
+});
+
+/** Admin revoke: delete any share regardless of owner. */
+apiRouter.delete('/admin/shares/:id', authenticateToken, requireAdmin, async (req, res) => {
+    const authReq = req as AuthRequest;
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
+    try {
+        const row = await pool.query('SELECT id, user_id, is_live, allow_recipient_uploads FROM shares WHERE id = $1', [id]);
+        if (row.rows.length === 0) return res.status(404).json({ error: 'Not found' });
+        cancelScheduledZipRebuild(id);
+        await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
+        try {
+            await fs.rm(path.join(UPLOAD_DIR, id), { recursive: true, force: true });
+        } catch { /* disk cleanup best-effort */ }
+        await pool.query('DELETE FROM shares WHERE id = $1', [id]);
+        await logAudit(authReq.user!.id, 'share_revoked', 'share', id, req, {
+            ownerId: row.rows[0].user_id,
+            is_live: row.rows[0].is_live,
+            allow_recipient_uploads: row.rows[0].allow_recipient_uploads,
+        });
+        res.json({ success: true });
+    } catch (e: any) {
+        console.error('Admin revoke error:', e);
+        res.status(500).json({ error: 'Failed to revoke share' });
+    }
+});
+
+apiRouter.get('/audit', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(String(req.query.limit || '100'), 10) || 100, 500);
+        const result = await pool.query(
+            `SELECT id, user_id, action, resource_type, resource_id, ip_address, created_at, details
+             FROM audit_logs
+             ORDER BY created_at DESC
+             LIMIT $1`,
+            [limit]
+        );
+        res.json(result.rows);
+    } catch (e: any) {
+        console.error('Audit list error:', e);
+        res.status(500).json({ error: 'Failed to load audit logs' });
+    }
+});
+
 apiRouter.get('/shares', authenticateToken, async (req, res) => {
     const authReq = req as AuthRequest;
     const config = await getConfig();
     const baseUrl = config.appUrl || process.env.FRONTEND_URL || 'http://localhost:5173';
-    const result = await pool.query(`SELECT s.*, (SELECT json_agg(f.*) FROM files f WHERE f.share_id = s.id) as files, (SELECT SUM(size) FROM files WHERE share_id = s.id) as total_size FROM shares s WHERE s.user_id = $1 ORDER BY created_at DESC`, [authReq.user!.id]);
+    const result = await pool.query(`SELECT s.*, (SELECT json_agg(f.*) FROM files f WHERE f.share_id = s.id) as files, (SELECT SUM(size) FROM files WHERE share_id = s.id) as total_size FROM shares s WHERE s.user_id = $1 AND COALESCE(s.allow_recipient_uploads, FALSE) = FALSE ORDER BY created_at DESC`, [authReq.user!.id]);
     res.json(result.rows.map(r => ({ ...r, url: `${baseUrl}/s/${r.id}`, protected: !!r.password_hash })));
 });
 
@@ -3800,131 +4387,13 @@ apiRouter.post('/shares/:id/resend', authenticateToken, async (req, res) => {
 
 
 // STAGE: Bestanden samenvoegen in TEMP maar nog niet aan share koppelen (preview mogelijk maken)
-apiRouter.post('/shares/:id/stage', authenticateToken, uploadLimiter, async (req, res) => {
-    const { id } = req.params;
-    const authReq = req as AuthRequest;
-    if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
-    const { files } = req.body; // Array of {fileName, fileId, size, mimeType}
-    if (!Array.isArray(files) || files.length === 0) {
-        return res.status(400).json({ error: 'Invalid or empty files data' });
-    }
-
-    const ownerRes = await pool.query('SELECT user_id FROM shares WHERE id = $1', [id]);
-    const ownership = evaluateShareOwnership(ownerRes.rows[0], authReq.user!.id);
-    if (!ownership.ok) return res.status(ownership.status).json({ error: ownership.error });
-
-    // We gebruiken hier GEEN DB transactie of cleaning, want het is temporary.
-    // De 'cleanup' job verwijdert oude meuk uit temp wel.
-
-    const stagedFiles = [];
-
-    try {
-        const config = await getConfig();
-        try {
-            assertUploadFileNamesAllowed(
-                files.map((f: { fileName?: string }) => f.fileName || ''),
-                config,
-                'user'
-            );
-        } catch (extErr: any) {
-            await unlinkTempPartFilesForShare(id);
-            return res.status(400).json({ error: extErr.message || 'File type not allowed' });
-        }
-
-        for (const f of files) {
-            if (!isValidId(f.fileId)) {
-                console.error(`Invalid fileId in stage: ${f.fileId}`);
-                continue; // Skip invalid files
-            }
-
-            const safeFileName = safeUploadBaseName(f.fileName);
-            if (!safeFileName) {
-                console.error(`Invalid fileName in stage: ${f.fileName}`);
-                continue;
-            }
-            // SECURITY: Generate a random ID to prevent file prediction/enumeration
-            const randomId = crypto.randomBytes(16).toString('hex');
-            const safeExt = path.extname(safeFileName);
-
-            // We slaan op als staged_{randomId}{ext}
-            const stagedName = `staged_${randomId}${safeExt}`;
-            const finalPath = path.join(TEMP_DIR, stagedName);
-
-            // Zelfde als POST /shares/:id/chunk + finalize: één bestand …/id_fileId_name.part (geen mergeChunks .part_0/.part_1)
-            const partPath = path.join(TEMP_DIR, `${id}_${f.fileId}_${safeFileName}.part`);
-            if (!isResolvedPathInsideDir(TEMP_DIR, partPath) || !isResolvedPathInsideDir(TEMP_DIR, finalPath)) {
-                throw new Error('Invalid temp path');
-            }
-            try {
-                await fs.access(partPath);
-            } catch {
-                throw new Error(`Missing upload data for "${f.fileName}". Upload incomplete.`);
-            }
-            try {
-                await fs.rename(partPath, finalPath);
-            } catch (e: any) {
-                throw new Error(`Failed to stage "${f.fileName}": ${e.message || 'rename failed'}`);
-            }
-
-            await scanPathWithClamav({
-                filePath: finalPath,
-                displayName: f.fileName,
-                fileSizeBytes: f.size,
-                config,
-                demoMode: DEMO_MODE,
-                scanContext: 'internal',
-                clamscanInstance,
-                unlink: safeUnlink,
-                messages: SCAN_MESSAGES_STAGED,
-                scanTimeoutMs: CLAMAV_TIMEOUT_MS,
-            });
-
-            stagedFiles.push({
-                tempId: stagedName,
-                originalName: f.fileName,
-                size: f.size,
-                mimeType: f.mimeType
-            });
-        }
-
-        res.json({ success: true, stagedFiles });
-    } catch (e: any) {
-        console.error('Stage error:', e);
-        res.status(500).json({ error: e.message || 'Staging failed' });
-    }
+apiRouter.post('/shares/:id/stage', authenticateToken, uploadLimiter, (_req, res) => {
+  res.status(410).json({ error: 'Legacy upload endpoint removed; use TUS /api/uploads/tus' });
 });
 
 // PREVIEW STAGED FILE
-apiRouter.get('/shares/preview-stage/:tempId', authenticateToken, downloadLimiter, async (req, res) => {
-    const { tempId } = req.params;
-
-    // Security check: tempId regex validation (staged_HEX.ext)
-    const tempIdRegex = /^staged_[a-f0-9]{32}(\.[a-zA-Z0-9]+)?$/;
-    if (!tempId || !tempIdRegex.test(tempId)) {
-        return res.status(403).send('Invalid file');
-    }
-
-    const filePath = path.join(TEMP_DIR, tempId);
-
-    // Extra path traversal check
-    if (!isResolvedPathInsideDir(TEMP_DIR, filePath)) {
-        return res.status(403).send('Invalid path');
-    }
-    try {
-        await fs.access(filePath);
-
-        // Force download for dangerous types (XSS prevention)
-        const ext = path.extname(tempId).toLowerCase();
-        const dangerousTypes = ['.html', '.htm', '.xhtml', '.svg', '.xml', '.php'];
-
-        if (dangerousTypes.includes(ext)) {
-            return res.status(403).send('Preview not allowed for this file type');
-        }
-
-        res.sendFile(filePath);
-    } catch {
-        res.status(404).send('File not found or expired');
-    }
+apiRouter.get('/shares/preview-stage/:tempId', authenticateToken, downloadLimiter, (_req, res) => {
+  res.status(410).json({ error: 'Legacy upload endpoint removed; use TUS /api/uploads/tus' });
 });
 
 apiRouter.get('/shares/:id/download', downloadLimiter, async (req, res) => {
@@ -3944,12 +4413,18 @@ apiRouter.get('/shares/:id/download', downloadLimiter, async (req, res) => {
 
         // 2. Haal share info op inclusief password_hash
         const shareCheck = await pool.query(
-            'SELECT max_downloads, download_count, expires_at, password_hash FROM shares WHERE id = $1',
+            'SELECT user_id, allow_recipient_uploads, max_downloads, download_count, expires_at, password_hash FROM shares WHERE id = $1',
             [id]
         );
 
         if (shareCheck.rows.length === 0) { release(); return res.status(404).send('Share not found'); }
         const share = shareCheck.rows[0];
+
+        // Blind drop (4C): the zip of recipient uploads is owner-only. No download counting, no cookies.
+        if (isBlindDropShare(share) && !requesterOwnsShare(req, cookies, share.user_id)) {
+            release();
+            return denyBlindDropPublic(res);
+        }
 
         // 3. BEVEILIGINGS CHECK: Als er een wachtwoord op zit, check het cookie
         if (share.password_hash) {
@@ -3982,6 +4457,7 @@ apiRouter.get('/shares/:id/download', downloadLimiter, async (req, res) => {
             if (row.max_downloads != null && row.download_count >= row.max_downloads) {
                 await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
             }
+            void recordFirstDownload(makeNotifyDeps(req), String(id)).catch(() => {});
             res.cookie(dlCookieName, '1', {
                 httpOnly: true,
                 sameSite: 'lax',
@@ -3993,23 +4469,55 @@ apiRouter.get('/shares/:id/download', downloadLimiter, async (req, res) => {
             }
         }
 
-        const files = (await pool.query('SELECT * FROM files WHERE share_id = $1', [id])).rows;
+        // Optional selective file download: ?files=11,12,15 (streams a custom ZIP of those clean files).
+        let selectedIds: number[] | null = null;
+        if (typeof req.query.files === 'string' && req.query.files.trim().length > 0) {
+            const rawParts = req.query.files.split(',').map((s) => s.trim()).filter(Boolean);
+            if (rawParts.length > 500 || rawParts.some((p) => !/^\d+$/.test(p))) {
+                release();
+                return res.status(400).send('Invalid file selection');
+            }
+            selectedIds = [...new Set(rawParts.map((p) => parseInt(p, 10)).filter((n) => Number.isSafeInteger(n) && n > 0))];
+            if (selectedIds.length === 0) {
+                release();
+                return res.status(400).send('Invalid file selection');
+            }
+        }
+
+        const files = selectedIds
+            ? (await pool.query(
+                `SELECT * FROM files
+                 WHERE share_id = $1
+                   AND (scan_status IS NULL OR scan_status = 'clean')
+                   AND id = ANY($2::int[])
+                 ORDER BY id`,
+                [id, selectedIds]
+            )).rows
+            : (await pool.query(
+                `SELECT * FROM files
+                 WHERE share_id = $1
+                   AND (scan_status IS NULL OR scan_status = 'clean')
+                 ORDER BY id`,
+                [id]
+            )).rows;
         if (files.length === 0) { release(); return res.status(404).send('Empty'); }
 
-        const manifest = computeManifest(files);
-        const streamed = await tryStreamPrezip(
-            res,
-            pool,
-            SHARE_ZIPS_DIR,
-            'share',
-            id,
-            manifest,
-            `${id}.zip`
-        );
-        if (streamed) {
-            const totalSize = files.reduce((acc: number, f: any) => acc + parseInt(f.size), 0);
-            await logAudit(null, 'download_zip', 'share', id, req, { size: totalSize, prezip: true });
-            return;
+        if (!selectedIds) {
+            const manifest = computeManifest(files);
+            const streamed = await tryStreamPrezip(
+                res,
+                pool,
+                SHARE_ZIPS_DIR,
+                'share',
+                id,
+                manifest,
+                `${id}.zip`
+            );
+            if (streamed) {
+                const totalSize = files.reduce((acc: number, f: any) => acc + parseInt(f.size), 0);
+                await logAudit(null, 'download_zip', 'share', id, req, { size: totalSize, prezip: true });
+                return;
+            }
         }
 
         const totalSize = files.reduce((acc: number, f: any) => acc + parseInt(f.size), 0);
@@ -4021,22 +4529,25 @@ apiRouter.get('/shares/:id/download', downloadLimiter, async (req, res) => {
         });
 
         res.setHeader('Content-Type', 'application/zip');
-        res.attachment(`${id}.zip`);
+        res.attachment(selectedIds ? `${id}-selected.zip` : `${id}.zip`);
         archive.pipe(res);
 
+        let folders: FolderRow[] = [];
+        try {
+            folders = (await pool.query(
+                'SELECT id, parent_folder_id, name FROM share_folders WHERE share_id = $1',
+                [id]
+            )).rows;
+        } catch { /* table may not exist on very old DBs mid-migrate */ }
+
         const usedNames = new Set<string>();
-        files.forEach(f => {
+        files.forEach((f: any) => {
             const isMedia = config.zipNoMedia && (f.mime_type?.startsWith('image') || f.mime_type?.startsWith('video') || f.mime_type?.startsWith('audio'));
             const shouldStore = !useCompression || isMedia;
-            let entryName = f.original_name;
-            if (usedNames.has(entryName)) {
-                let counter = 1;
-                const ext = path.extname(entryName);
-                const base = path.basename(entryName, ext);
-                while (usedNames.has(`${base} (${counter})${ext}`)) counter++;
-                entryName = `${base} (${counter})${ext}`;
-            }
-            usedNames.add(entryName);
+            const desired = sanitizeZipEntryPath(
+                resolveVirtualFilePath(folders, f.folder_id, f.original_name)
+            ) || f.original_name;
+            const entryName = uniqueZipEntryName(usedNames, desired);
             archive.file(f.storage_path, { name: entryName, store: shouldStore } as Parameters<ZipArchive['file']>[1]);
         });
 
@@ -4057,6 +4568,7 @@ apiRouter.delete('/shares/:id', authenticateToken, uploadLimiter, async (req, re
     if (share.rows.length > 0) {
         clearUploadSessionKeys(authReq.params.id);
         await unlinkTempPartFilesForShare(authReq.params.id);
+        cancelScheduledZipRebuild(authReq.params.id);
         await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', authReq.params.id);
         // EERST proberen bestanden te verwijderen
         try {
@@ -4080,30 +4592,54 @@ apiRouter.delete('/shares/:id/files/:fileId', authenticateToken, uploadLimiter, 
 
     // 1. Haal bestand info op
     const file = await pool.query(
-        'SELECT f.storage_path FROM files f JOIN shares s ON f.share_id = s.id WHERE f.id = $1 AND s.user_id = $2 AND s.id = $3',
+        'SELECT f.storage_path, s.is_live, s.allow_recipient_uploads FROM files f JOIN shares s ON f.share_id = s.id WHERE f.id = $1 AND s.user_id = $2 AND s.id = $3',
         [fileId, authReq.user!.id, id]
     );
 
     if (file.rows.length > 0) {
-        // 2. Verwijder bestand uit DB en disk
+        // Owners may delete on any of their shares (draft included); the live flag only drives zip freshness.
+        assertLiveOrDraft(file.rows[0], { allowDraft: true });
+        const blindDrop = isBlindDropShare(file.rows[0]);
+        const storagePath = file.rows[0].storage_path as string | null;
+        const pathsToDelete = [
+            storagePath,
+            ...getAllThumbnailPaths(UPLOAD_DIR, String(id), String(fileId)),
+        ].filter(Boolean) as string[];
         await pool.query('DELETE FROM files WHERE id = $1', [fileId]);
-        if (file.rows[0].storage_path) await safeUnlink(file.rows[0].storage_path);
+        if (pathsToDelete.length > 0) {
+            try {
+                const client = await pool.connect();
+                try {
+                    await enqueuePaths(client, pathsToDelete);
+                } finally {
+                    client.release();
+                }
+            } catch {
+                for (const p of pathsToDelete) await safeUnlink(p);
+            }
+        }
 
         const remaining = await pool.query('SELECT COUNT(*) FROM files WHERE share_id = $1', [id]);
         const count = parseInt(remaining.rows[0].count);
 
-        if (count === 0) {
-            // Share is leeg, ruim alles op (folder + share record)
+        // A blind drop stays open for new guest uploads even when its last file is removed.
+        if (count === 0 && !blindDrop) {
+            cancelScheduledZipRebuild(id);
+            await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
             try {
                 await fs.rm(path.join(UPLOAD_DIR, id), { recursive: true, force: true });
             } catch (e) { }
 
-            await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
             await pool.query('DELETE FROM shares WHERE id = $1', [id]);
             await logAudit(authReq.user!.id, 'share_deleted_empty', 'share', id, req, { reason: 'last_file_deleted' });
 
-            // Stuur terug dat share ook verwijderd is
             return res.json({ success: true, shareDeleted: true });
+        }
+
+        // Zip is removed from disk immediately; stale mark + debounced rebuild (skipped for blind drops).
+        await onShareFilesChanged(id);
+        if (file.rows[0].is_live) {
+            await logAudit(authReq.user!.id, 'share.live.file_deleted', 'share', id, req, { fileId });
         }
 
         res.json({ success: true, shareDeleted: false });
@@ -4115,68 +4651,200 @@ apiRouter.delete('/shares/:id/files/:fileId', authenticateToken, uploadLimiter, 
 apiRouter.delete('/shares/:id/folder', authenticateToken, uploadLimiter, async (req, res) => {
     const authReq = req as AuthRequest;
     const { id } = req.params;
-    const folderPath = req.query.path as string;
+    const folderPath = (req.query.path as string | undefined)?.replace(/^\/+|\/+$/g, '');
+    const folderIdParam = req.query.folderId as string | undefined;
 
-    if (!folderPath) {
-        return res.status(400).json({ error: 'Folder path is required' });
+    if (!folderPath && !folderIdParam) {
+        return res.status(400).json({ error: 'Folder path or folderId is required' });
     }
 
     try {
-        // 1. Verify Ownership & Get Share
-        const shareRes = await pool.query('SELECT user_id FROM shares WHERE id = $1', [id]);
+        const shareRes = await pool.query('SELECT user_id, is_live, allow_recipient_uploads FROM shares WHERE id = $1', [id]);
         if (shareRes.rows.length === 0) return res.status(404).json({ error: 'Share not found' });
         if (shareRes.rows[0].user_id !== authReq.user!.id) return res.status(403).json({ error: 'Access denied' });
+        assertLiveOrDraft(shareRes.rows[0], { allowDraft: true });
 
-        // 2. Find all files that are inside this folder (prefix match on original_name)
-        // We look for files where original_name starts with "{folderPath}/"
-        const prefix = folderPath.endsWith('/') ? folderPath : `${folderPath}/`;
+        const folders = (await pool.query(
+            'SELECT id, parent_folder_id, name FROM share_folders WHERE share_id = $1',
+            [id]
+        ).catch(() => ({ rows: [] }))).rows as FolderRow[];
 
-        // Escape special characters in prefix for LIKE query if necessary, but standard parameterization handles most.
-        // However, standard SQL 'LIKE' needs % wildcards.
-        const fileRes = await pool.query(
-            'SELECT id, storage_path FROM files WHERE share_id = $1 AND original_name LIKE $2',
-            [id, `${prefix}%`]
-        );
+        let rootFolderId = folderIdParam || null;
+        if (!rootFolderId && folderPath) {
+            const match = folders.find((f) => buildFolderPath(folders, f.id) === folderPath);
+            if (match) rootFolderId = match.id;
+        }
 
-        if (fileRes.rows.length === 0) {
+        let files: Array<{ id: number; storage_path: string | null }> = [];
+        if (rootFolderId) {
+            const subtree = await pool.query(
+                `WITH RECURSIVE subtree AS (
+                    SELECT id FROM share_folders WHERE id = $1 AND share_id = $2
+                    UNION ALL
+                    SELECT f.id FROM share_folders f JOIN subtree s ON f.parent_folder_id = s.id
+                 )
+                 SELECT files.id, files.storage_path FROM files
+                 WHERE share_id = $2 AND folder_id IN (SELECT id FROM subtree)`,
+                [rootFolderId, id]
+            );
+            files = subtree.rows;
+        } else if (folderPath) {
+            const prefix = `${folderPath}/`;
+            const legacy = await pool.query(
+                'SELECT id, storage_path FROM files WHERE share_id = $1 AND original_name LIKE $2',
+                [id, `${prefix}%`]
+            );
+            files = legacy.rows;
+        }
+
+        if (files.length === 0 && !rootFolderId) {
             return res.status(404).json({ error: 'Folder not found or empty' });
         }
 
-        // 3. Delete files from DB & Disk
-        for (const file of fileRes.rows) {
-            await pool.query('DELETE FROM files WHERE id = $1', [file.id]);
-            if (file.storage_path) await safeUnlink(file.storage_path);
+        const paths = [
+            ...(files.map((f) => f.storage_path).filter(Boolean) as string[]),
+            ...files.flatMap((f) => getAllThumbnailPaths(UPLOAD_DIR, String(id), f.id)),
+        ];
+        const client = await pool.connect();
+        try {
+            await client.query('BEGIN');
+            if (paths.length) await enqueuePaths(client, paths);
+            for (const file of files) {
+                await client.query('DELETE FROM files WHERE id = $1', [file.id]);
+            }
+            if (rootFolderId) {
+                await client.query('DELETE FROM share_folders WHERE id = $1 AND share_id = $2', [rootFolderId, id]);
+            }
+            await client.query('COMMIT');
+        } catch (e) {
+            await client.query('ROLLBACK');
+            throw e;
+        } finally {
+            client.release();
         }
 
-        // 4. Try to remove the physical folder structure if it exists (best effort)
-        // The files are flattened in the share folder, but if we had a structure logic...
-        // Actually, in this app 'files' are stored flat with a random hash name in uploaddir/shareid/
-        // The 'folder' structure is virtual based on 'original_name'.
-        // So we only needed to delete the files that matched the virtual path.
-
-        // Check if share is empty
         const remaining = await pool.query('SELECT COUNT(*) FROM files WHERE share_id = $1', [id]);
         const count = parseInt(remaining.rows[0].count);
+        const blindDrop = isBlindDropShare(shareRes.rows[0]);
 
-        if (count === 0) {
+        // Blind drops stay open for new guest uploads even when the last folder is emptied.
+        if (count === 0 && !blindDrop) {
             try {
                 await fs.rm(path.join(UPLOAD_DIR, id), { recursive: true, force: true });
             } catch (e) { }
 
+            cancelScheduledZipRebuild(id);
             await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
             await pool.query('DELETE FROM shares WHERE id = $1', [id]);
             await logAudit(authReq.user!.id, 'share_deleted_empty', 'share', id, req, { reason: 'folder_deleted_empty' });
             return res.json({ success: true, shareDeleted: true });
         }
 
-        await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
-        void triggerPrezip('share', id);
-        await logAudit(authReq.user!.id, 'folder_deleted', 'share', id, req, { folder: folderPath, fileCount: fileRes.rows.length });
+        await onShareFilesChanged(id);
+        if (shareRes.rows[0].is_live) {
+            await logAudit(authReq.user!.id, 'share.live.folder_mutated', 'share', id, req, {
+                folderPath: folderPath || null,
+                folderId: folderIdParam || null,
+            });
+        }
+        await logAudit(authReq.user!.id, 'folder_deleted', 'share', id, req, {
+            folder: folderPath || rootFolderId,
+            fileCount: files.length,
+        });
         res.json({ success: true, shareDeleted: false });
-
     } catch (e: any) {
         console.error('Delete folder error:', e);
         res.status(500).json({ error: 'Failed to delete folder' });
+    }
+});
+
+// DASHBOARD COLLECTIONS (1 niveau diep)
+apiRouter.get('/collections', authenticateToken, async (req, res) => {
+    const authReq = req as AuthRequest;
+    try {
+        const rows = await pool.query(
+            `SELECT id, name, color, icon, created_at,
+                    (SELECT COUNT(*)::int FROM shares s WHERE s.collection_id = c.id AND s.user_id = $1) AS share_count
+             FROM dashboard_collections c
+             WHERE c.user_id = $1
+             ORDER BY lower(c.name)`,
+            [authReq.user!.id]
+        );
+        res.json(rows.rows);
+    } catch (e: any) {
+        console.error('List collections error:', e);
+        res.status(500).json({ error: 'Failed to list collections' });
+    }
+});
+
+apiRouter.post('/collections', authenticateToken, async (req, res) => {
+    const authReq = req as AuthRequest;
+    try {
+        const name = String(req.body?.name || '').trim();
+        if (!name || name.length > 255) return res.status(400).json({ error: 'Invalid name' });
+        const color = req.body?.color ? String(req.body.color).slice(0, 32) : null;
+        const icon = req.body?.icon ? String(req.body.icon).slice(0, 64) : null;
+        const inserted = await pool.query(
+            `INSERT INTO dashboard_collections (user_id, name, color, icon)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id, name, color, icon, created_at`,
+            [authReq.user!.id, name, color, icon]
+        );
+        res.status(201).json(inserted.rows[0]);
+    } catch (e: any) {
+        console.error('Create collection error:', e);
+        res.status(500).json({ error: 'Failed to create collection' });
+    }
+});
+
+apiRouter.put('/collections/:id', authenticateToken, async (req, res) => {
+    const authReq = req as AuthRequest;
+    try {
+        const name = req.body?.name !== undefined ? String(req.body.name).trim() : undefined;
+        if (name !== undefined && (!name || name.length > 255)) return res.status(400).json({ error: 'Invalid name' });
+        const color = req.body?.color !== undefined ? (req.body.color ? String(req.body.color).slice(0, 32) : null) : undefined;
+        const icon = req.body?.icon !== undefined ? (req.body.icon ? String(req.body.icon).slice(0, 64) : null) : undefined;
+        const updated = await pool.query(
+            `UPDATE dashboard_collections SET
+                name = COALESCE($3, name),
+                color = CASE WHEN $4::boolean THEN $5 ELSE color END,
+                icon = CASE WHEN $6::boolean THEN $7 ELSE icon END
+             WHERE id = $1 AND user_id = $2
+             RETURNING id, name, color, icon, created_at`,
+            [
+                authReq.params.id,
+                authReq.user!.id,
+                name ?? null,
+                color !== undefined,
+                color ?? null,
+                icon !== undefined,
+                icon ?? null,
+            ]
+        );
+        if (updated.rows.length === 0) return res.status(404).json({ error: 'Not found' });
+        res.json(updated.rows[0]);
+    } catch (e: any) {
+        console.error('Update collection error:', e);
+        res.status(500).json({ error: 'Failed to update collection' });
+    }
+});
+
+apiRouter.delete('/collections/:id', authenticateToken, async (req, res) => {
+    const authReq = req as AuthRequest;
+    try {
+        await pool.query(
+            `UPDATE shares SET collection_id = NULL WHERE collection_id = $1 AND user_id = $2`,
+            [authReq.params.id, authReq.user!.id]
+        );
+        const deleted = await pool.query(
+            `DELETE FROM dashboard_collections WHERE id = $1 AND user_id = $2 RETURNING id`,
+            [authReq.params.id, authReq.user!.id]
+        );
+        if (deleted.rows.length === 0) return res.status(404).json({ error: 'Not found' });
+        res.json({ success: true });
+    } catch (e: any) {
+        console.error('Delete collection error:', e);
+        res.status(500).json({ error: 'Failed to delete collection' });
     }
 });
 
@@ -4185,12 +4853,45 @@ apiRouter.post('/reverse', authenticateToken, async (req, res) => {
     const authReq = req as AuthRequest;
     try {
         const validated = reverseShareSchema.parse(authReq.body);
-        // Haal de nieuwe expiration velden op
-        const { name, maxSize, expirationVal, expirationUnit, password, notify, sendEmailTo, thankYouMessage, customSlug } = validated;
+        const {
+            name,
+            maxSize,
+            expirationVal,
+            expirationUnit,
+            password,
+            notify,
+            notifyExpiry,
+            sendEmailTo,
+            message,
+            thankYouMessage,
+            customSlug,
+            presetId,
+        } = validated;
 
         const config = await getConfig();
+        if (config.featureReverseEmbed === false) {
+            return res.status(403).json({ error: 'Recipient upload / reverse shares are disabled by the administrator.' });
+        }
+
+        const globalPolicy = normalizeShareDefaults(config.shareDefaults, config);
+        const adminPresets = config.featurePresets !== false ? normalizeAdminPresets(config.sharePresets) : [];
+        const activeAdminPreset = typeof presetId === 'string'
+            ? adminPresets.find((p) => p.id === presetId && p.enabled !== false && p.kind === 'reverse') || null
+            : null;
+        const effectivePolicy = resolveEffectiveSharePolicy(globalPolicy, activeAdminPreset);
+
+        if (effectivePolicy.locked.has('requirePassword') && effectivePolicy.values.requirePassword && (!password || !password.trim())) {
+            return res.status(400).json({ error: 'A password is required for this link by policy.' });
+        }
+
         const maxAllowedBytes = getBytes(config.maxSizeVal || 10, config.maxSizeUnit || 'GB');
-        const cappedMaxSize = Math.min(maxSize, maxAllowedBytes);
+        const requestedMaxBytes = effectivePolicy.locked.has('reverseMaxSize')
+            ? getBytes(
+                effectivePolicy.values.reverseMaxSizeVal || config.reverseDefaultMaxSizeVal || 1,
+                effectivePolicy.values.reverseMaxSizeUnit || config.reverseDefaultMaxSizeUnit || 'GB'
+            )
+            : maxSize;
+        const cappedMaxSize = Math.min(requestedMaxBytes, maxAllowedBytes);
 
         // Default naam instellen als deze leeg is
         const finalName = (name && name.trim() !== '') ? name : 'Reverse Share';
@@ -4201,34 +4902,81 @@ apiRouter.post('/reverse', authenticateToken, async (req, res) => {
             if (!isValidSlug(id)) return res.status(400).json({ error: 'Link may only contain letters, numbers and hyphens.' });
 
             // Check of ID al bestaat in reverse_shares
-            const check = await pool.query('SELECT id FROM reverse_shares WHERE id = $1', [id]);
-            if (check.rows.length > 0) return res.status(409).json({ error: 'This Link is already in use.' });
+            if (await isSlugTaken(id)) return res.status(409).json({ error: 'This Link is already in use.' });
         } else {
             id = await generateSecureId();
         }
 
-        // Bereken expiresAt met de helper functie (net zoals bij normale shares)
-        let expiresAt = null;
-        if (expirationVal && expirationVal > 0) {
-            expiresAt = new Date(Date.now() + getTimeInMs(expirationVal, expirationUnit || 'Days'));
+        // Bereken expiresAt met policy-afdwinging en max-expiration cap
+        let expVal = effectivePolicy.locked.has('expiration')
+            ? Number(effectivePolicy.values.expirationVal ?? config.defaultExpirationVal ?? 0)
+            : (expirationVal ?? Number(effectivePolicy.values.expirationVal ?? 0));
+        let expUnit = effectivePolicy.locked.has('expiration')
+            ? (effectivePolicy.values.expirationUnit || config.defaultExpirationUnit || 'Days')
+            : (expirationUnit || effectivePolicy.values.expirationUnit || 'Days');
+        if (config.maxExpirationVal > 0 && expVal > 0) {
+            const reqMs = getTimeInMs(expVal, expUnit);
+            const maxMs = getTimeInMs(config.maxExpirationVal, config.maxExpirationUnit);
+            if (reqMs > maxMs) {
+                expVal = config.maxExpirationVal;
+                expUnit = config.maxExpirationUnit;
+            }
         }
+        let expiresAt = null;
+        if (expVal && expVal > 0) {
+            expiresAt = new Date(Date.now() + getTimeInMs(expVal, expUnit));
+        }
+        if (expiresAt === null && config.allowNeverExpire === false) {
+            return res.status(400).json({ error: 'Never-expire links are disabled. Set an expiry.' });
+        }
+
+        const finalNotify = effectivePolicy.locked.has('notify_recipient_upload')
+            ? effectivePolicy.values.notify_recipient_upload === true
+            : notify;
+        const finalNotifyExpiry = effectivePolicy.locked.has('notify_expiry')
+            ? effectivePolicy.values.notify_expiry !== false
+            : (notifyExpiry ?? true);
+        const finalMessage = effectivePolicy.locked.has('message')
+            ? (effectivePolicy.values.message || null)
+            : (message?.trim() || null);
+        const finalThankYou = effectivePolicy.locked.has('thankYouMessage')
+            ? (effectivePolicy.values.thankYouMessage || null)
+            : (thankYouMessage?.trim() || null);
 
         const passHash = password ? await Bun.password.hash(password) : null;
 
-        // Voeg thank_you_message toe aan insert
+        // Unified model: a reverse share is a share with allow_recipient_uploads (never live).
         await pool.query(
-            `INSERT INTO reverse_shares (id, user_id, name, max_size, expires_at, password_hash, notify_email, thank_you_message) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-            [id, authReq.user!.id, finalName, cappedMaxSize, expiresAt, passHash, notify, thankYouMessage || null]
+            `INSERT INTO shares
+                (id, user_id, name, message, password_hash, expires_at, allow_recipient_uploads, is_live,
+                 recipient_max_total, notify_email, notify_recipient_upload, notify_expiry, thank_you_message, zip_status)
+             VALUES ($1, $2, $3, $4, $5, $6, TRUE, FALSE, $7, $8, $8, $9, $10, 'none')`,
+            [id, authReq.user!.id, finalName, finalMessage, passHash, expiresAt, cappedMaxSize, finalNotify, finalNotifyExpiry, finalThankYou]
         );
         const baseUrl = getBaseUrl(config, req);
-        const link = `${baseUrl}/r/${id}`;
-        if (sendEmailTo) { await sendEmail(sendEmailTo, 'Upload Request', `<strong>${escapeHtml(authReq.user!.email)}</strong> invited you to upload files.`, link, 'Upload Files'); }
+        const link = `${baseUrl}/s/${id}`;
+        if (sendEmailTo) {
+            const recipientsList = validateAndSplitEmails(sendEmailTo);
+            const introHtml = finalMessage
+                ? `<p>${escapeHtml(finalMessage).replace(/\n/g, '<br>')}</p>`
+                : '';
+            for (const email of recipientsList) {
+                await sendEmail(
+                    email,
+                    'Upload Request',
+                    `<p><strong>${escapeHtml(authReq.user!.email)}</strong> invited you to upload files.</p>${introHtml}`,
+                    link,
+                    'Upload Files'
+                );
+            }
+        }
         res.json({
             success: true,
             url: link,
             name: finalName,
+            message: finalMessage,
             expiresAt: expiresAt ? expiresAt.toISOString() : null,
-            thankYouMessage: thankYouMessage || null,
+            thankYouMessage: finalThankYou,
         });
     } catch (e: any) {
         if (e instanceof z.ZodError) {
@@ -4242,22 +4990,71 @@ apiRouter.post('/reverse', authenticateToken, async (req, res) => {
 apiRouter.get('/reverse', authenticateToken, async (req, res) => {
     const authReq = req as AuthRequest;
     const config = await getConfig();
-    const result = await pool.query(`SELECT r.*, (SELECT COUNT(*) FROM files f WHERE f.reverse_share_id = r.id) as file_count FROM reverse_shares r WHERE r.user_id = $1 ORDER BY created_at DESC`, [authReq.user!.id]);
-    res.json(result.rows.map(r => ({ ...r, url: `${config.appUrl || 'http://localhost:5173'}/r/${r.id}` })));
+    const baseUrl = config.appUrl || 'http://localhost:5173';
+    const unified = await pool.query(
+        `SELECT s.id, s.user_id, s.name, s.recipient_max_total AS max_size, s.expires_at, s.password_hash,
+                s.notify_email, s.thank_you_message, s.created_at,
+                (SELECT COUNT(*) FROM files f WHERE f.share_id = s.id) AS file_count
+         FROM shares s WHERE s.user_id = $1 AND s.allow_recipient_uploads = TRUE ORDER BY s.created_at DESC`,
+        [authReq.user!.id]
+    );
+    // Safety net: rows not yet migrated (migration failed / not run).
+    const legacy = await pool.query(
+        `SELECT r.*, (SELECT COUNT(*) FROM files f WHERE f.reverse_share_id = r.id) as file_count FROM reverse_shares r WHERE r.user_id = $1 ORDER BY created_at DESC`,
+        [authReq.user!.id]
+    );
+    const rows = [
+        ...unified.rows.map(r => ({ ...r, url: `${baseUrl}/s/${r.id}` })),
+        ...legacy.rows.map(r => ({ ...r, url: `${baseUrl}/r/${r.id}` })),
+    ].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    res.json(rows);
 });
 
 apiRouter.delete('/reverse/:id', authenticateToken, async (req, res) => {
     const authReq = req as AuthRequest;
-    await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'reverse', authReq.params.id);
-    await pool.query('DELETE FROM reverse_shares WHERE id = $1 AND user_id = $2', [authReq.params.id, authReq.user!.id]);
+    const { id } = authReq.params;
+    const userId = authReq.user!.id;
+    const unified = await pool.query(
+        'SELECT id FROM shares WHERE id = $1 AND user_id = $2 AND allow_recipient_uploads = TRUE',
+        [id, userId]
+    );
+    if (unified.rows.length > 0) {
+        cancelScheduledZipRebuild(id);
+        await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', id);
+        await pool.query('DELETE FROM shares WHERE id = $1 AND user_id = $2 AND allow_recipient_uploads = TRUE', [id, userId]);
+        return res.json({ success: true });
+    }
+    const legacy = await pool.query('SELECT id FROM reverse_shares WHERE id = $1 AND user_id = $2', [id, userId]);
+    if (legacy.rows.length > 0) {
+        await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'reverse', id);
+        await pool.query('DELETE FROM reverse_shares WHERE id = $1 AND user_id = $2', [id, userId]);
+    }
     res.json({ success: true });
 });
 
 apiRouter.get('/reverse/:id/files', authenticateToken, async (req, res) => {
     const authReq = req as AuthRequest;
+    const unified = await pool.query(
+        'SELECT id FROM shares WHERE id = $1 AND user_id = $2 AND allow_recipient_uploads = TRUE',
+        [authReq.params.id, authReq.user!.id]
+    );
+    if (unified.rows.length > 0) {
+        const files = await pool.query(
+            `SELECT * FROM files WHERE share_id = $1
+             AND (scan_status IS NULL OR scan_status = 'clean')
+             ORDER BY created_at DESC`,
+            [authReq.params.id]
+        );
+        return res.json(files.rows);
+    }
     const check = await pool.query('SELECT id FROM reverse_shares WHERE id = $1 AND user_id = $2', [authReq.params.id, authReq.user!.id]);
     if (check.rows.length === 0) return res.status(403).json({ error: 'Access denied' });
-    const files = await pool.query('SELECT * FROM files WHERE reverse_share_id = $1 ORDER BY created_at DESC', [authReq.params.id]);
+    const files = await pool.query(
+        `SELECT * FROM files WHERE reverse_share_id = $1
+         AND (scan_status IS NULL OR scan_status = 'clean')
+         ORDER BY created_at DESC`,
+        [authReq.params.id]
+    );
     res.json(files.rows);
 });
 
@@ -4276,13 +5073,7 @@ apiRouter.all('/reverse/files/:fileId/download', authenticateToken, downloadLimi
     const serveInline = wantInline || previewStreamPost;
 
     // Check of de file bestaat EN of de huidige user eigenaar is van de reverse share
-    const result = await pool.query(
-        `SELECT f.storage_path, f.original_name 
-         FROM files f 
-         JOIN reverse_shares r ON f.reverse_share_id = r.id 
-         WHERE f.id = $1 AND r.user_id = $2`,
-        [req.params.fileId, authReq.user!.id]
-    );
+    const result = await pool.query(OWNER_REVERSE_FILE_SQL, [req.params.fileId, authReq.user!.id]);
 
     if (result.rows.length === 0) {
         return res.status(404).send('File not found or access denied.');
@@ -4318,14 +5109,12 @@ apiRouter.all('/reverse/files/:fileId/download', authenticateToken, downloadLimi
     }
 
     if (serveInline) {
-        const inlineMimes: Record<string, string> = {
-            '.pdf': 'application/pdf',
-            '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
-            '.mp4': 'video/mp4', '.webm': 'video/webm', '.ogg': 'video/ogg', '.mov': 'video/quicktime', '.avi': 'video/x-msvideo', '.mkv': 'video/x-matroska',
-            '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.aac': 'audio/aac'
-        };
-        const mime = inlineMimes[ext] || 'application/octet-stream';
+        const mime = getInlineContentType(file.original_name);
+        if (!mime) {
+            return res.download(resolvedPath, file.original_name);
+        }
         res.setHeader('Content-Type', mime);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         const base = path.basename(file.original_name);
         res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(base)}`);
         return res.sendFile(resolvedPath);
@@ -4352,40 +5141,63 @@ apiRouter.get('/reverse/:id/download', authenticateToken, downloadLimiter, async
         const authReq = req as AuthRequest;
 
         // Check eigenaarschap
-        const shareCheck = await pool.query(
-            'SELECT id FROM reverse_shares WHERE id = $1 AND user_id = $2',
+        const unifiedCheck = await pool.query(
+            'SELECT id FROM shares WHERE id = $1 AND user_id = $2 AND allow_recipient_uploads = TRUE',
             [req.params.id, authReq.user!.id]
         );
-        if (shareCheck.rows.length === 0) return res.status(403).send('Access denied');
+        const isUnified = unifiedCheck.rows.length > 0;
+        if (!isUnified) {
+            const shareCheck = await pool.query(
+                'SELECT id FROM reverse_shares WHERE id = $1 AND user_id = $2',
+                [req.params.id, authReq.user!.id]
+            );
+            if (shareCheck.rows.length === 0) return res.status(403).send('Access denied');
+        }
 
-        const files = await pool.query('SELECT * FROM files WHERE reverse_share_id = $1', [req.params.id]);
+        // Only clean files — infected/failed rows may have unlinked storage and would break the zip.
+        const files = isUnified
+            ? await pool.query(
+                `SELECT * FROM files WHERE share_id = $1
+                 AND (scan_status IS NULL OR scan_status = 'clean')`,
+                [req.params.id]
+            )
+            : await pool.query(
+                `SELECT * FROM files WHERE reverse_share_id = $1
+                 AND (scan_status IS NULL OR scan_status = 'clean')`,
+                [req.params.id]
+            );
         if (files.rows.length === 0) return res.status(404).send('No files');
 
         const config = await getConfig();
-        const manifest = computeManifest(files.rows);
-        const streamed = await tryStreamPrezip(
-            res,
-            pool,
-            SHARE_ZIPS_DIR,
-            'reverse',
-            req.params.id,
-            manifest,
-            `reverse_share_${req.params.id}.zip`
-        );
-        if (streamed) {
-            await logAudit(authReq.user!.id, 'reverse_download_zip', 'reverse_share', req.params.id, req, {
-                prezip: true,
-            });
-            return;
-        }
-
+        // Blind-drop (allow_recipient_uploads) and legacy reverse shares never use a prezip: always stream on the fly.
         const archive = new ZipArchive({ zlib: { level: config.zipLevel || 5 } });
 
         res.attachment(`reverse_share_${req.params.id}.zip`);
         archive.pipe(res);
 
+        let folders: FolderRow[] = [];
+        if (isUnified) {
+            try {
+                folders = (await pool.query(
+                    'SELECT id, parent_folder_id, name FROM share_folders WHERE share_id = $1',
+                    [req.params.id]
+                )).rows;
+            } catch { /* table may not exist mid-migrate */ }
+        }
+
+        const usedNames = new Set<string>();
         for (const f of files.rows) {
-            archive.file(f.storage_path, { name: f.original_name });
+            if (!f.storage_path) continue;
+            try {
+                await fs.access(f.storage_path);
+            } catch {
+                continue;
+            }
+            const desired = sanitizeZipEntryPath(
+                resolveVirtualFilePath(folders, f.folder_id, f.original_name)
+            ) || path.basename(String(f.original_name || 'file'));
+            const entryName = uniqueZipEntryName(usedNames, desired);
+            archive.file(f.storage_path, { name: entryName });
         }
 
         // Audit log voor eigenaar download
@@ -4404,8 +5216,33 @@ const publicLimiter = createRateLimiter(60 * 1000, 100, "Too many requests");
 
 // PUBLIC
 apiRouter.get('/public/shares/:id', publicLimiter, async (req, res) => {
+    // Canonical id: real share id, otherwise an alias created by the reverse→shares migration.
+    const canonicalId = await resolveShareId(req.params.id);
+
+    if (!canonicalId) {
+        // Safety net: reverse share not migrated yet (or migration failed) → same blind-drop payload.
+        const legacy = await loadReverseTarget(pool, req.params.id);
+        if (!legacy) return res.status(404).json({ error: 'Not found' });
+        if (legacy.row.expires_at && new Date() > new Date(legacy.row.expires_at)) return res.status(410).json({ error: 'Expired' });
+        const cfg = await getConfig();
+        return res.json({
+            id: legacy.id,
+            kind: 'reverse',
+            allowRecipientUploads: true,
+            name: legacy.row.name,
+            message: null,
+            protected: !!legacy.row.password_hash,
+            thankYouMessage: legacy.row.thank_you_message ?? null,
+            maxSize: legacy.row.max_size ?? null,
+            files: [],
+            appName: cfg.appName,
+            view_mode: 'list',
+            effectiveViewMode: 'list',
+        });
+    }
+
     // 1. Haal ook max_downloads en download_count op
-    const share = await pool.query('SELECT name, password_hash, expires_at, message, max_downloads, download_count FROM shares WHERE id = $1', [req.params.id]);
+    const share = await pool.query('SELECT name, password_hash, expires_at, message, max_downloads, download_count, view_mode, allow_recipient_uploads, thank_you_message, recipient_max_total FROM shares WHERE id = $1', [canonicalId]);
 
     if (share.rows.length === 0) return res.status(404).json({ error: 'Not found' });
 
@@ -4414,6 +5251,25 @@ apiRouter.get('/public/shares/:id', publicLimiter, async (req, res) => {
     // 2. Check Expiratie
     if (s.expires_at && new Date() > new Date(s.expires_at)) return res.status(410).json({ error: 'Expired' });
 
+    // Reverse capability (blind drop): never list files; the client renders the guest upload view.
+    if (s.allow_recipient_uploads === true) {
+        const cfg = await getConfig();
+        return res.json({
+            id: canonicalId,
+            kind: 'reverse',
+            allowRecipientUploads: true,
+            name: s.name,
+            message: s.message ?? null,
+            protected: !!s.password_hash,
+            thankYouMessage: s.thank_you_message ?? null,
+            maxSize: s.recipient_max_total ?? null,
+            files: [],
+            appName: cfg.appName,
+            view_mode: 'list',
+            effectiveViewMode: 'list',
+        });
+    }
+
     // 3. Check Download Limiet (Dit zorgt dat de bestanden verborgen blijven)
     if (s.max_downloads && s.download_count >= s.max_downloads) {
         return res.status(410).json({ error: 'Download limit reached' });
@@ -4421,13 +5277,114 @@ apiRouter.get('/public/shares/:id', publicLimiter, async (req, res) => {
 
     const isProtected = !!s.password_hash;
     const config = await getConfig();
-    const files = isProtected ? [] : (await pool.query('SELECT id, original_name, size, mime_type FROM files WHERE share_id = $1', [req.params.id])).rows;
-    res.json({ name: s.name, message: s.message, protected: isProtected, files, appName: config.appName });
+    const files = isProtected
+        ? []
+        : await listShareFilesForClient(canonicalId);
+
+    // First view (unlocked shares only — password gate counts after verify).
+    if (!isProtected) {
+        void recordFirstView(makeNotifyDeps(req), canonicalId).catch(() => {});
+    }
+
+    res.json({
+        id: canonicalId,
+        name: s.name,
+        message: s.message,
+        expiresAt: s.expires_at ?? null,
+        protected: isProtected,
+        files,
+        appName: config.appName,
+        view_mode: s.view_mode || 'auto',
+        effectiveViewMode: resolveEffectiveViewMode(s.view_mode, files),
+    });
+});
+
+/**
+ * Soft-expiry extend: GET never mutates (mail scanners). POST extends +7 days and clears
+ * expiration_notified_at so the next cycle can notify again.
+ */
+apiRouter.get('/extend/:token', publicLimiter, async (req, res) => {
+    const token = String(req.params.token || '');
+    if (!token || token.length < 16 || token.length > 128) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    const tokenHash = hashExtendToken(token);
+    const row = await pool.query(
+        `SELECT id, name, expires_at, extend_token_hash, extend_token_expires_at
+         FROM shares
+         WHERE extend_token_hash = $1`,
+        [tokenHash]
+    );
+    if (row.rows.length === 0) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    const share = row.rows[0];
+    if (share.extend_token_expires_at && new Date(share.extend_token_expires_at) < new Date()) {
+        return res.status(410).json({ error: 'This extend link has expired' });
+    }
+    if (!verifyExtendToken(token, share.extend_token_hash)) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    res.json({
+        shareId: share.id,
+        name: share.name,
+        expiresAt: share.expires_at,
+        extendDays: 7,
+        // Confirmation required — callers must POST to actually extend.
+        confirmRequired: true,
+    });
+});
+
+apiRouter.post('/extend/:token', publicLimiter, async (req, res) => {
+    const token = String(req.params.token || '');
+    if (!token || token.length < 16 || token.length > 128) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    const tokenHash = hashExtendToken(token);
+    const row = await pool.query(
+        `SELECT id, name, expires_at, extend_token_hash, extend_token_expires_at, user_id
+         FROM shares WHERE extend_token_hash = $1`,
+        [tokenHash]
+    );
+
+    if (row.rows.length === 0) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    const share = row.rows[0];
+    if (!verifyExtendToken(token, share.extend_token_hash)) {
+        return res.status(404).json({ error: 'Invalid or expired extend link' });
+    }
+    if (share.extend_token_expires_at && new Date(share.extend_token_expires_at) < new Date()) {
+        return res.status(410).json({ error: 'This extend link has expired' });
+    }
+
+    const newExpiry = computeExtendedExpiry(share.expires_at, 7);
+    await pool.query(
+        `UPDATE shares
+         SET expires_at = $1,
+             expiration_notified_at = NULL,
+             extend_token_hash = NULL,
+             extend_token_expires_at = NULL
+         WHERE id = $2 AND extend_token_hash = $3`,
+        [newExpiry, share.id, tokenHash]
+    );
+    await logAudit(share.user_id, 'share.extended', 'share', share.id, req, {
+        newExpiresAt: newExpiry.toISOString(),
+    });
+
+    const config = await getConfig();
+    const baseUrl = getBaseUrl(config, req);
+    res.json({
+        success: true,
+        expiresAt: newExpiry.toISOString(),
+        shareUrl: `${baseUrl}/s/${share.id}`,
+        name: share.name,
+    });
 });
 
 apiRouter.post('/shares/:id/verify', loginLimiter, async (req, res) => {
     const { id } = req.params;
-    const result = await pool.query('SELECT password_hash FROM shares WHERE id = $1', [id]);
+    const result = await pool.query('SELECT password_hash, view_mode, allow_recipient_uploads FROM shares WHERE id = $1', [id]);
 
     if (result.rows.length === 0) return res.status(404).json({ error: 'Not found' });
 
@@ -4451,8 +5408,17 @@ apiRouter.post('/shares/:id/verify', loginLimiter, async (req, res) => {
             maxAge: 3600000 // 1 uur
         });
 
-        const files = (await pool.query('SELECT id, original_name, size, mime_type FROM files WHERE share_id = $1', [req.params.id])).rows;
-        res.json({ valid: true, files });
+        // Reverse capability = blind drop: never expose recipient uploads (4C hardens the remaining routes).
+        const files = result.rows[0].allow_recipient_uploads === true ? [] : await listShareFilesForClient(req.params.id);
+        if (result.rows[0].allow_recipient_uploads !== true) {
+            void recordFirstView(makeNotifyDeps(req), String(id)).catch(() => {});
+        }
+        res.json({
+            valid: true,
+            files,
+            view_mode: result.rows[0].view_mode || 'auto',
+            effectiveViewMode: resolveEffectiveViewMode(result.rows[0].view_mode, files),
+        });
     } else {
         res.json({ valid: false });
     }
@@ -4480,8 +5446,14 @@ const shareFileHandler = async (req: any, res: any) => {
     const hasDownloaded = cookies[cookieName];
 
     // 0. Eerst share info ophalen om wachtwoord status te checken
-    const shareInfo = await pool.query('SELECT password_hash FROM shares WHERE id = $1', [id]);
+    const shareInfo = await pool.query('SELECT password_hash, user_id, allow_recipient_uploads FROM shares WHERE id = $1', [id]);
     if (shareInfo.rows.length === 0) return res.status(404).send('Share not found');
+
+    // Blind drop (4C): download / inline preview / HEAD / Range / POST preview / /ui/payload are owner-only.
+    // Checked before password, counters and cookies so nothing about uploaded content is observable.
+    if (isBlindDropShare(shareInfo.rows[0]) && !requesterOwnsShare(req, cookies, shareInfo.rows[0].user_id)) {
+        return denyBlindDropPublic(res);
+    }
 
     // BEVEILIGINGS CHECK: Als er een wachtwoord op zit, check het cookie
     if (shareInfo.rows[0].password_hash) {
@@ -4519,12 +5491,14 @@ const shareFileHandler = async (req: any, res: any) => {
 
     // Stap 1: Metadata checken (nu we weten dat toegang mag)
     const check = await pool.query(
-        'SELECT s.max_downloads, s.download_count, s.expires_at, f.storage_path, f.original_name FROM files f JOIN shares s ON f.share_id = s.id WHERE s.id = $1 AND f.id = $2',
+        'SELECT s.max_downloads, s.download_count, s.expires_at, f.storage_path, f.original_name, f.scan_status FROM files f JOIN shares s ON f.share_id = s.id WHERE s.id = $1 AND f.id = $2',
         [id, fileId]
     );
 
     if (check.rows.length === 0) return res.status(404).send('Not found');
     const data = check.rows[0];
+    // Files still being scanned / infected / failed are never served.
+    if (data.scan_status && data.scan_status !== 'clean') return res.status(404).send('Not found');
 
     if (data.expires_at && new Date() > new Date(data.expires_at)) {
         return res.status(410).send('Expired');
@@ -4543,6 +5517,8 @@ const shareFileHandler = async (req: any, res: any) => {
         if (updateRes.rowCount === 0) {
             return res.status(410).end();
         }
+
+        void recordFirstDownload(makeNotifyDeps(req), String(id)).catch(() => {});
 
         // Cookie zetten - Forceer secure wanneer productie of HTTPS app URL
         const cfg = await getConfig();
@@ -4577,31 +5553,17 @@ const shareFileHandler = async (req: any, res: any) => {
         const stat = fs.statSync(resolvedPath);
         const ext = path.extname(data.original_name).toLowerCase();
         
-        // Map extensions to MIME types
-        const mimeTypes: Record<string, string> = {
-            '.pdf': 'application/pdf',
-            '.mp4': 'video/mp4',
-            '.webm': 'video/webm',
-            '.ogg': 'video/ogg',
-            '.mov': 'video/quicktime',
-            '.avi': 'video/x-msvideo',
-            '.mkv': 'video/x-matroska',
-            '.jpg': 'image/jpeg',
-            '.jpeg': 'image/jpeg',
-            '.png': 'image/png',
-            '.gif': 'image/gif',
-            '.webp': 'image/webp',
-        };
-        
-        res.setHeader('Content-Type', mimeTypes[ext] || 'application/octet-stream');
+        // Only allowlisted inline types are advertised (SVG/HTML/XML/etc. → octet-stream).
+        res.setHeader('Content-Type', getInlineContentType(data.original_name) || 'application/octet-stream');
         res.setHeader('Content-Length', stat.size);
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('X-Download-Options', 'noopen');
         return res.status(200).end();
     }
 
-    // Handle Range requests for video streaming
-    if (req.headers.range) {
+    // Handle Range requests for allowlisted video/audio streaming only
+    const rangeMime = getInlineContentType(data.original_name);
+    if (req.headers.range && isRangeStreamableMime(rangeMime)) {
         const fs = require('fs');
         const stat = fs.statSync(resolvedPath);
         const parts = req.headers.range.replace(/bytes=/, '').split('-');
@@ -4613,12 +5575,7 @@ const shareFileHandler = async (req: any, res: any) => {
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('Content-Length', chunksize);
         
-        const ext = path.extname(data.original_name).toLowerCase();
-        const videoMimes: Record<string, string> = {
-            '.mp4': 'video/mp4', '.webm': 'video/webm', '.ogg': 'video/ogg',
-            '.mov': 'video/quicktime', '.avi': 'video/x-msvideo', '.mkv': 'video/x-matroska'
-        };
-        res.setHeader('Content-Type', videoMimes[ext] || 'video/mp4');
+        res.setHeader('Content-Type', rangeMime as string);
         res.status(206);
         
         const stream = fs.createReadStream(resolvedPath, { start, end });
@@ -4628,25 +5585,31 @@ const shareFileHandler = async (req: any, res: any) => {
 
     // Inline weergave in browser (preview): geen attachment — anders pakken download-managers de stream af
     if (serveInline) {
-        const inlineMimes: Record<string, string> = {
-            '.pdf': 'application/pdf',
-            '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
-            '.mp4': 'video/mp4', '.webm': 'video/webm', '.ogg': 'video/ogg', '.mov': 'video/quicktime', '.avi': 'video/x-msvideo', '.mkv': 'video/x-matroska',
-            '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.aac': 'audio/aac'
-        };
+        // Allowlist only (jpeg/png/webp/gif, pdf, mp4/webm, audio/*). null → SVG/HTML/XML/unknown.
+        const inlineMime = getInlineContentType(data.original_name);
         /**
          * POST /ui/payload: response als JSON + base64 i.p.v. ruwe bytes — download-managers koppelen vaak nog aan
          * dezelfde URL; zo is er geen PDF/octet-stream body om te onderscheppen.
          */
         if (req.uiPayload === true) {
-            const mime = inlineMimes[ext] || 'application/octet-stream';
+            // Cap in-memory base64 previews (PDF/HTML/etc.) — client caps alone are too late.
+            const UI_PAYLOAD_MAX_BYTES = 20 * 1024 * 1024;
+            const st = await fs.stat(resolvedPath);
+            if (st.size > UI_PAYLOAD_MAX_BYTES) {
+                return res.status(413).json({ error: 'File too large for inline preview' });
+            }
             const buf = await fs.readFile(resolvedPath);
             res.setHeader('Cache-Control', 'no-store');
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
-            return res.json({ t: mime, d: buf.toString('base64') });
+            return res.json({ t: inlineMime || 'application/octet-stream', d: buf.toString('base64') });
         }
-        const mime = inlineMimes[ext] || 'application/octet-stream';
-        res.setHeader('Content-Type', mime);
+        if (!inlineMime) {
+            // Never render SVG/HTML/XML/etc. inline: force download.
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            return res.download(resolvedPath, data.original_name);
+        }
+        res.setHeader('Content-Type', inlineMime);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         const base = path.basename(data.original_name);
         res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(base)}`);
         return res.sendFile(resolvedPath);
@@ -4671,40 +5634,8 @@ apiRouter.post('/ui/payload', downloadLimiter, async (req: any, res: any) => {
 });
 
 /** Staged temp-bestand (My Shares → edit): zelfde JSON+base64 als /ui/payload; GET /preview-stage bestaat alleen voor raw download. */
-apiRouter.post('/ui/staged', authenticateToken, downloadLimiter, async (req: any, res: any) => {
-    const tempIdRaw = req.body?.c;
-    if (tempIdRaw == null || tempIdRaw === '') {
-        return res.status(400).json({ error: 'Invalid payload' });
-    }
-    const tempId = String(tempIdRaw);
-    const tempIdRegex = /^staged_[a-f0-9]{32}(\.[a-zA-Z0-9]+)?$/;
-    if (!tempIdRegex.test(tempId)) {
-        return res.status(403).json({ error: 'Invalid file' });
-    }
-    const filePath = path.join(TEMP_DIR, tempId);
-    if (!isResolvedPathInsideDir(TEMP_DIR, filePath)) {
-        return res.status(403).json({ error: 'Invalid path' });
-    }
-    try {
-        await fs.access(filePath);
-    } catch {
-        return res.status(404).json({ error: 'Not found' });
-    }
-    const ext = path.extname(tempId).toLowerCase();
-    const dangerousTypes = ['.html', '.htm', '.xhtml', '.svg', '.xml', '.php'];
-    if (dangerousTypes.includes(ext)) {
-        return res.status(403).json({ error: 'Preview not allowed' });
-    }
-    const inlineMimes: Record<string, string> = {
-        '.pdf': 'application/pdf',
-        '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
-        '.mp4': 'video/mp4', '.webm': 'video/webm'
-    };
-    const mime = inlineMimes[ext] || 'application/octet-stream';
-    const buf = await fs.readFile(filePath);
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    return res.json({ t: mime, d: buf.toString('base64') });
+apiRouter.post('/ui/staged', authenticateToken, downloadLimiter, (_req, res) => {
+  res.status(410).json({ error: 'Legacy upload endpoint removed; use TUS /api/uploads/tus' });
 });
 
 /** Reverse-share bestand (eigenaar): JSON+base64 i.p.v. GET …/reverse/files/:id/download (pdf.js / IDM). */
@@ -4714,13 +5645,7 @@ apiRouter.post('/ui/reverse-file', authenticateToken, downloadLimiter, async (re
     if (fileIdRaw == null || fileIdRaw === '') {
         return res.status(400).json({ error: 'Invalid payload' });
     }
-    const result = await pool.query(
-        `SELECT f.storage_path, f.original_name 
-         FROM files f 
-         JOIN reverse_shares r ON f.reverse_share_id = r.id 
-         WHERE f.id = $1 AND r.user_id = $2`,
-        [fileIdRaw, authReq.user!.id]
-    );
+    const result = await pool.query(OWNER_REVERSE_FILE_SQL, [fileIdRaw, authReq.user!.id]);
     if (result.rows.length === 0) {
         return res.status(404).json({ error: 'Not found' });
     }
@@ -4743,6 +5668,11 @@ apiRouter.post('/ui/reverse-file', authenticateToken, downloadLimiter, async (re
         '.mp4': 'video/mp4', '.webm': 'video/webm'
     };
     const mime = inlineMimes[ext] || 'application/octet-stream';
+    const UI_PAYLOAD_MAX_BYTES = 20 * 1024 * 1024;
+    const st = await fs.stat(resolvedPath);
+    if (st.size > UI_PAYLOAD_MAX_BYTES) {
+        return res.status(413).json({ error: 'File too large for inline preview' });
+    }
     const buf = await fs.readFile(resolvedPath);
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -4761,19 +5691,98 @@ apiRouter.post(
 
 apiRouter.all('/shares/:id/files/:fileId', downloadLimiter, shareFileHandler);
 
+/**
+ * Thumbnails live in UPLOAD_DIR/<shareId>/thumbs and are only reachable through this route
+ * (same access rules as file preview/download; blind-drop shares are owner-only).
+ */
+apiRouter.get('/shares/:id/files/:fileId/thumbnail', thumbnailLimiter, async (req: any, res: any) => {
+    const { id, fileId } = req.params;
+    if (!isValidId(id) || !/^\d+$/.test(String(fileId))) return res.status(404).send('Not found');
+
+    const shareRes = await pool.query(
+        'SELECT user_id, password_hash, expires_at, max_downloads, download_count, allow_recipient_uploads FROM shares WHERE id = $1',
+        [id]
+    );
+    if (shareRes.rows.length === 0) return res.status(404).send('Not found');
+    const share = shareRes.rows[0];
+
+    const cookies = parseCookies(req);
+    let isOwner = false;
+    const authToken = cookies.token || req.headers['authorization']?.split(' ')[1];
+    if (authToken) {
+        try {
+            const user = jwt.verify(authToken, JWT_SECRET) as any;
+            isOwner = share.user_id != null && String(user.id) === String(share.user_id);
+        } catch { /* not an owner token */ }
+    }
+
+    if (!isOwner) {
+        // Blind-drop: recipients/public must never see uploaded content.
+        if (share.allow_recipient_uploads) return res.status(403).send('Forbidden');
+        if (share.expires_at && new Date() > new Date(share.expires_at)) return res.status(410).send('Expired');
+        if (share.max_downloads && share.download_count >= share.max_downloads) return res.status(410).send('Download limit reached');
+        if (share.password_hash) {
+            const authCookie = cookies[`share_auth_${id}`];
+            if (!authCookie) return res.status(403).send('Access Denied: Password required.');
+            try {
+                const decoded: any = jwt.verify(authCookie, JWT_SECRET);
+                if (decoded.shareId !== id) throw new Error('Mismatch');
+            } catch {
+                return res.status(403).send('Access Denied: Session expired.');
+            }
+        }
+    }
+
+    const fileRes = await pool.query(
+        'SELECT id, storage_path, original_name, mime_type, scan_status, media_width, media_height FROM files WHERE id = $1 AND share_id = $2',
+        [fileId, id]
+    );
+    const file = fileRes.rows[0];
+    if (!file || !file.storage_path) return res.status(404).send('Not found');
+    if (file.scan_status && file.scan_status !== 'clean') return res.status(404).send('Not found');
+    if (!isThumbnailableFile(file.mime_type, file.original_name)) return res.status(404).send('No thumbnail');
+
+    const sourcePath = path.resolve(file.storage_path);
+    if (!isResolvedPathInsideDir(UPLOAD_DIR, sourcePath)) return res.status(500).send('File path security violation');
+    const thumbSize = parseThumbnailSize(req.query?.size);
+    const thumbPath = getThumbnailPath(UPLOAD_DIR, id, file.id, thumbSize);
+    if (!isResolvedPathInsideDir(UPLOAD_DIR, thumbPath)) return res.status(500).send('File path security violation');
+
+    try {
+        await fs.access(thumbPath);
+    } catch {
+        // Older files or high-res (`size=lg`) tiles: build lazily (in-flight deduped) and backfill aspect dimensions.
+        const built = await generateThumbnailWithMeta(sourcePath, thumbPath, thumbSize);
+        if (!built.ok) return res.status(404).send('No thumbnail');
+        if (!file.media_width || !file.media_height) {
+            void pool.query(
+                `UPDATE files SET media_width = COALESCE(media_width, $1), media_height = COALESCE(media_height, $2) WHERE id = $3`,
+                [built.width, built.height, file.id]
+            ).catch(() => { });
+        }
+    }
+
+    res.setHeader('Content-Type', 'image/webp');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.sendFile(thumbPath);
+});
+
 // GUEST UPLOAD
 apiRouter.get('/public/reverse/:id', async (req, res) => {
     const { id } = req.params;
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid link ID format' });
-    // Selecteer ook thank_you_message
-    const result = await pool.query('SELECT name, max_size, expires_at, password_hash, thank_you_message FROM reverse_shares WHERE id = $1', [id]);
-    if (result.rows.length === 0) return res.status(404).json({ error: 'Not found' });
-    const share = result.rows[0];
+    // Unified shares first (alias-aware), legacy reverse_shares as fallback.
+    const target = await loadReverseTarget(pool, id);
+    if (!target) return res.status(404).json({ error: 'Not found' });
+    const share = target.row;
     if (share.expires_at && new Date() > new Date(share.expires_at)) return res.status(410).json({ error: 'Expired' });
 
     const config = await getConfig();
     res.json({
+        id: target.id,
         name: share.name,
+        message: share.message ?? null,
         maxSize: share.max_size,
         protected: !!share.password_hash,
         thankYouMessage: share.thank_you_message,
@@ -4781,388 +5790,99 @@ apiRouter.get('/public/reverse/:id', async (req, res) => {
     });
 });
 
-apiRouter.post('/public/reverse/:id/verify', loginLimiter, async (req, res) => {
+// Old `/r/:id` links that collided with a share id resolve through share_id_aliases.
+// The frontend /r/:id redirect calls this to learn the canonical `/s/:id`.
+apiRouter.get('/public/reverse/:id/resolve', publicLimiter, async (req, res) => {
     const { id } = req.params;
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid link ID format' });
-    const result = await pool.query('SELECT password_hash FROM reverse_shares WHERE id = $1', [id]);
+    const target = await loadReverseTarget(pool, id);
+    if (target) return res.json({ id: target.id });
+    // Not a reverse share: still honour aliases/plain shares so the redirect lands on a sensible page.
+    const canonical = await resolveShareId(id);
+    if (!canonical) return res.status(404).json({ error: 'Not found' });
+    res.json({ id: canonical });
+});
 
-    if (result.rows.length === 0) return res.status(404).json({ error: 'Not found' });
+apiRouter.post('/public/reverse/:id/verify', loginLimiter, async (req, res) => {
+    const { id: publicId } = req.params;
+    if (!isValidId(publicId)) return res.status(400).json({ error: 'Invalid link ID format' });
+    const target = await loadReverseTarget(pool, publicId);
+    if (!target) return res.status(404).json({ error: 'Not found' });
+    const id = target.id;
+    const result = { rows: [target.row] };
 
     const passwordRev = req.body?.password;
     if (typeof passwordRev !== 'string') return res.status(400).json({ error: 'Invalid password' });
-    const valid = await Bun.password.verify(passwordRev, result.rows[0].password_hash);
+    const valid = result.rows[0].password_hash
+        ? await Bun.password.verify(passwordRev, result.rows[0].password_hash)
+        : true;
 
     if (valid) {
-        // --- BEVEILIGING START ---
-        const token = jwt.sign({ shareId: id, scope: 'upload' }, JWT_SECRET, { expiresIn: '1h' });
-        const config = await getConfig();
-        const cookieOpts = getSessionCookieOptions(config, 3600000);
-
-        res.cookie(`rev_auth_${id}`, token, {
-            httpOnly: cookieOpts.httpOnly,
-            secure: cookieOpts.secure,
-            sameSite: 'strict',
-            maxAge: 3600000
-        });
-        // --- BEVEILIGING EIND ---
-
-        res.json({ valid: true });
+        // Scoped nst1 upload token only — do not mint session-shaped JWTs without a user id.
+        const uploadToken = issueShareToken({ shareId: id, scope: 'upload', ttlSec: 3600 }, JWT_SECRET);
+        res.json({ valid: true, uploadToken });
     } else {
         res.json({ valid: false });
+    }
+});
+
+/** Cookie-loze upload token for reverse/unified shares (open or after password). */
+apiRouter.post('/public/shares/:id/upload-token', loginLimiter, async (req, res) => {
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).json({ error: 'Invalid link ID format' });
+
+    try {
+        // Unified shares (alias-aware) and legacy reverse_shares.
+        const target = await loadReverseTarget(pool, id);
+        let share: any = target ? { ...target.row, allow_recipient_uploads: true } : null;
+        let uploadShareId = target ? target.id : id;
+
+        if (!share) {
+            // Exists but does not accept uploads → 403; unknown → 404.
+            const canonical = await resolveShareId(id);
+            if (!canonical) return res.status(404).json({ error: 'Not found' });
+            uploadShareId = canonical;
+            share = { allow_recipient_uploads: false };
+        }
+
+        if (!share.allow_recipient_uploads) {
+            return res.status(403).json({ error: 'Uploads not allowed on this share' });
+        }
+        if (share.expires_at && new Date() > new Date(share.expires_at)) {
+            return res.status(410).json({ error: 'Expired' });
+        }
+
+        if (share.password_hash) {
+            const password = req.body?.password;
+            if (typeof password !== 'string') return res.status(400).json({ error: 'Password required' });
+            const ok = await Bun.password.verify(password, share.password_hash);
+            if (!ok) return res.status(401).json({ error: 'Invalid password' });
+        }
+
+        const uploadToken = issueShareToken({ shareId: uploadShareId, scope: 'upload', ttlSec: 3600 }, JWT_SECRET);
+        res.json({ uploadToken, expiresIn: 3600 });
+    } catch (e) {
+        console.error('upload-token error:', e);
+        res.status(500).json({ error: 'Server error' });
     }
 });
 
 // REVERSE SHARE CHUNKED UPLOAD (GUEST)
 
 // STAP 1: Init Guest Upload (JSON only — no file body; size limits apply on /chunk)
-apiRouter.post('/public/reverse/:id/init', uploadLimiter, async (req, res) => {
-    const { id } = req.params;
-    if (!isValidId(id)) return res.status(400).json({ error: 'Invalid link ID format' });
-    const shareRes = await pool.query('SELECT * FROM reverse_shares WHERE id = $1', [id]);
-    if (shareRes.rows.length === 0) return res.status(404).json({ error: 'Link not found' });
-
-    const share = shareRes.rows[0];
-    if (share.expires_at && new Date() > new Date(share.expires_at)) {
-        return res.status(410).json({ error: 'Link has expired' });
-    }
-
-    if (share.password_hash) {
-        const cookies = parseCookies(req);
-        const token = cookies[`rev_auth_${id}`];
-        if (!token) return res.status(403).json({ error: 'Password required' });
-
-        try {
-            const decoded: any = jwt.verify(token, JWT_SECRET);
-            if (decoded.shareId !== id) throw new Error();
-        } catch { return res.status(403).json({ error: 'Session invalid' }); }
-    }
-
-    const rawFileNames = (req.body as { fileNames?: unknown })?.fileNames;
-    if (rawFileNames !== undefined && rawFileNames !== null) {
-        if (!Array.isArray(rawFileNames)) {
-            return res.status(400).json({ error: 'fileNames must be an array of strings' });
-        }
-        try {
-            const config = await getConfig();
-            assertUploadFileNamesAllowed(
-                rawFileNames.map((n) => String(n)),
-                config,
-                'guest'
-            );
-        } catch (e: any) {
-            return res.status(400).json({ error: e.message || 'File type not allowed' });
-        }
-    }
-
-    res.json({ success: true, reverseShareId: id });
+apiRouter.post('/public/reverse/:id/init', uploadLimiter, (_req, res) => {
+  res.status(410).json({ error: 'Legacy upload endpoint removed; use TUS /api/uploads/tus' });
 });
 
 // STAP 2: Chunk Guest Upload
-apiRouter.post('/public/reverse/:id/chunk', checkUploadLimits, uploadLimiter, chunkUploadPublic.single('chunk'), async (req, res) => {
-    const { id } = req.params;
-    if (!isValidId(id)) return res.status(400).json({ error: 'Invalid reverse share ID format' });
-    const { fileName, chunkIndex, fileId, chunkHash } = req.body;
-    if (!isValidId(fileId)) return res.status(400).json({ error: 'Invalid File ID format' });
-
-    if (!req.file) return res.status(400).json({ error: 'No data' });
-
-    if (!isPathUnderDir(TEMP_DIR, req.file.path)) {
-        await safeUnlink(req.file.path);
-        return res.status(400).json({ error: 'Invalid upload path' });
-    }
-
-    // UNIEKE NAAM: Opslaan als .part bestand (één bestand dat groeit)
-    const safeFileName = safeUploadBaseName(fileName);
-    if (!safeFileName) {
-        await safeUnlink(req.file.path);
-        return res.status(400).json({ error: 'Invalid file name' });
-    }
-    if (await rejectBlockedUploadFilename(fileName, 'guest', res, req.file.path)) return;
-
-    const partFilePath = path.join(TEMP_DIR, `rev_${id}_${fileId}_${safeFileName}.part`);
-    if (!isResolvedPathInsideDir(TEMP_DIR, partFilePath)) {
-        await safeUnlink(req.file.path);
-        return res.status(400).json({ error: 'Invalid path' });
-    }
-
-    try {
-        // 2. Database checks (Quota & Validiteit & PASSWORD)
-        // Let op: 'r.password_hash' toegevoegd aan SELECT
-        const shareCheck = await pool.query(
-            `SELECT r.max_size, r.password_hash, COALESCE(SUM(f.size), 0) as current_used 
-             FROM reverse_shares r 
-             LEFT JOIN files f ON r.id = f.reverse_share_id 
-             WHERE r.id = $1 
-             GROUP BY r.id`,
-            [id]
-        );
-
-        if (shareCheck.rows.length === 0) {
-            await safeUnlink(req.file.path);
-            return res.status(404).json({ error: 'Link not found' });
-        }
-
-        const share = shareCheck.rows[0];
-
-        if (share.password_hash) {
-            const cookies = parseCookies(req);
-            const token = cookies[`rev_auth_${id}`];
-            if (!token) {
-                await safeUnlink(req.file.path);
-                return res.status(403).json({ error: 'Password required' });
-            }
-            try {
-                const decoded: any = jwt.verify(token, JWT_SECRET);
-                if (decoded.shareId !== id) throw new Error();
-            } catch {
-                await safeUnlink(req.file.path);
-                return res.status(403).json({ error: 'Session invalid' });
-            }
-        }
-
-        const { max_size, current_used } = share;
-        const maxSize = parseInt(max_size);
-        const currentDbUsage = parseInt(current_used);
-
-        const chunkData = await fs.readFile(req.file.path);
-
-        const chunkHashStrGuest = typeof chunkHash === 'string' ? chunkHash : '';
-        if (chunkHashStrGuest) {
-            if (!/^[a-fA-F0-9]{64}$/.test(chunkHashStrGuest)) {
-                await safeUnlink(req.file.path);
-                return res.status(400).json({ error: 'Invalid chunk hash format' });
-            }
-
-            const cryptoMod = await import('crypto');
-            const hash = cryptoMod.createHash('sha256').update(chunkData).digest('hex');
-
-            if (hash !== chunkHashStrGuest.toLowerCase()) {
-                await safeUnlink(req.file.path);
-                return res.status(400).json({ error: 'Chunk hash mismatch - data corruption detected' });
-            }
-        }
-
-        // Get expected chunk size from header or use default (20MB)
-        const sizeMap: any = { 'KB': 1024, 'MB': 1024 * 1024, 'GB': 1024 * 1024 * 1024, 'TB': 1024 * 1024 * 1024 * 1024 };
-        const defaultChunkSize = 20 * 1024 * 1024; // 20MB default
-        const chunkSize = parseInt(req.headers['x-chunk-size'] as string) || defaultChunkSize;
-
-        const chunkIdx = parseInt(String(chunkIndex), 10);
-        if (!Number.isFinite(chunkIdx) || chunkIdx < 0) {
-            await safeUnlink(req.file.path);
-            return res.status(400).json({ error: 'Invalid chunk index' });
-        }
-
-        /** Zelfde als /shares/:id/chunk: zonder bestaand .part mag chunk > 0 niet (parallel batches retryen tot chunk 0 klaar is). */
-        if (chunkIdx > 0) {
-            try {
-                await fs.access(partFilePath);
-            } catch {
-                await safeUnlink(req.file.path);
-                return res.status(400).json({ error: 'Upload chunk 0 before later chunks for each file.' });
-            }
-        }
-
-        // Bij chunk 0: quota + schone start (na eventuele gefaalde eerdere upload)
-        if (chunkIdx === 0) {
-            if (maxSize > 0 && currentDbUsage >= maxSize) {
-                await safeUnlink(req.file.path);
-                return res.status(413).json({ error: `Share limit exceeded.` });
-            }
-            await safeUnlink(partFilePath);
-        }
-
-        const offset = chunkIdx * chunkSize;
-        
-        try {
-            const { createWriteStream } = await import('fs');
-            await new Promise<void>((resolve, reject) => {
-                const stream = createWriteStream(partFilePath, { 
-                    flags: 'r+',
-                    start: offset 
-                });
-                stream.on('error', reject);
-                stream.on('finish', resolve);
-                stream.end(chunkData);
-            });
-        } catch {
-            const { createWriteStream } = await import('fs');
-            await new Promise<void>((resolve, reject) => {
-                const stream = createWriteStream(partFilePath, { 
-                    flags: 'w',
-                    start: offset 
-                });
-                stream.on('error', reject);
-                stream.on('finish', resolve);
-                stream.end(chunkData);
-            });
-        }
-
-        await safeUnlink(req.file.path);
-
-        if (maxSize > 0) {
-            try {
-                const partStat = await fs.stat(partFilePath);
-                if (currentDbUsage + partStat.size > maxSize) {
-                    await safeUnlink(partFilePath);
-                    return res.status(413).json({ error: `Share limit exceeded.` });
-                }
-            } catch {
-                /* part may have been removed concurrently */
-            }
-        }
-
-        res.json({ success: true, chunkIndex: chunkIdx });
-    } catch (e: any) {
-        if (req.file) await safeUnlink(req.file.path);
-        console.error('Guest Chunk error:', e);
-        res.status(500).json({ error: 'Chunk write failed' });
-    }
+apiRouter.post('/public/reverse/:id/chunk', uploadLimiter, (_req, res) => {
+  res.status(410).json({ error: 'Legacy upload endpoint removed; use TUS /api/uploads/tus' });
 });
 
 // STAP 3: Finalize Guest Upload
 // ROBUUSTE GAST UPLOAD - FINALIZE
-apiRouter.post('/public/reverse/:id/finalize', uploadLimiter, async (req, res) => {
-    const { id } = req.params;
-    if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
-
-    const { files, password } = req.body;
-    if (!Array.isArray(files)) return res.status(400).json({ error: 'Invalid files data' });
-    for (const f of files) {
-        if (!isValidId(f.fileId)) return res.status(400).json({ error: 'Invalid File ID format' });
-    }
-
-
-    const client = await pool.connect();
-
-    try {
-        const config = await getConfig();
-        const totalUploadSize = files.reduce((acc: number, f: any) => acc + f.size, 0);
-
-        // 1. Check share en limieten
-        const shareRes = await client.query(`
-            SELECT r.*, COALESCE(SUM(f.size), 0) as current_used 
-            FROM reverse_shares r 
-            LEFT JOIN files f ON r.id = f.reverse_share_id 
-            WHERE r.id = $1 
-            GROUP BY r.id`, [id]);
-
-        if (shareRes.rows.length === 0) throw new Error('Invalid share');
-        const share = shareRes.rows[0];
-
-        if (share.password_hash) {
-            const cookies = parseCookies(req);
-            const token = cookies[`rev_auth_${id}`];
-            if (!token) throw new Error('Password required'); // Gooit error die door catch wordt gevangen
-
-            try {
-                const decoded: any = jwt.verify(token, JWT_SECRET);
-                if (decoded.shareId !== id) throw new Error();
-            } catch { throw new Error('Session invalid'); }
-        }
-
-        if (share.max_size > 0 && (parseInt(share.current_used) + totalUploadSize > parseInt(share.max_size))) {
-            throw new Error(`Upload exceeds the limit of ${formatBytes(share.max_size)}.`);
-        }
-
-        try {
-            assertUploadFileNamesAllowed(
-                files.map((f: { fileName?: string; originalName?: string }) => f.fileName || f.originalName || ''),
-                config,
-                'guest'
-            );
-        } catch (extErr: any) {
-            await unlinkTempPartFilesForReverseShare(id);
-            return res.status(400).json({ error: extErr.message || 'File type not allowed' });
-        }
-
-        await client.query('BEGIN');
-
-        // 3. Verwerken van bestanden
-        for (const f of files) {
-            // Bereken chunks
-            const k = 1024;
-            const sizeMap: any = { 'KB': k, 'MB': k * k, 'GB': k * k * k, 'TB': k * k * k * k };
-            const chunkSizeVal = config.chunkSizeVal || 20;
-            const chunkSizeUnit = config.chunkSizeUnit || 'MB';
-            const CHUNK_SIZE = chunkSizeVal * (sizeMap[chunkSizeUnit] || sizeMap['MB']);
-            const totalChunks = Math.ceil(f.size / CHUNK_SIZE);
-
-            // Bepaal paden
-            const safeOriginalName = sanitizeFilename(f.originalName);
-            const uniqueName = crypto.randomBytes(8).toString('hex') + path.extname(f.fileName);
-            const GUEST_DIR = path.join(UPLOAD_DIR, 'guest_uploads');
-            await fs.mkdir(GUEST_DIR, { recursive: true });
-            const finalPath = path.join(GUEST_DIR, uniqueName);
-
-            // Voeg samen (Rename .part file)
-            const safeChunkName = safeUploadBaseName(f.fileName);
-            if (!safeChunkName) throw new Error(`Invalid file name for ${f.originalName || 'upload'}`);
-            // Prefix for guest: rev_id_fileId_safeChunkName
-            const partPath = path.join(TEMP_DIR, `rev_${id}_${f.fileId}_${safeChunkName}.part`);
-            if (!isResolvedPathInsideDir(TEMP_DIR, partPath) || !isResolvedPathInsideDir(path.resolve(UPLOAD_DIR, 'guest_uploads'), finalPath)) {
-                throw new Error('Security error: invalid storage path');
-            }
-
-            try {
-                await fs.rename(partPath, finalPath);
-            } catch (e) {
-                throw new Error(`Upload failed processing ${f.originalName} (Part Missing)`);
-            }
-
-            await scanPathWithClamav({
-                filePath: finalPath,
-                displayName: f.originalName,
-                fileSizeBytes: f.size,
-                config,
-                demoMode: DEMO_MODE,
-                scanContext: 'reverse',
-                clamscanInstance,
-                unlink: safeUnlink,
-                messages: SCAN_MESSAGES_REVERSE,
-                scanTimeoutMs: CLAMAV_TIMEOUT_MS,
-            });
-
-            const dangerousTypes = ['.exe', '.bat', '.cmd', '.sh', '.php', '.pl', '.py', '.cgi', '.jar', '.msi', '.com', '.scr', '.hta'];
-            if (dangerousTypes.includes(path.extname(safeOriginalName).toLowerCase())) {
-                await safeUnlink(finalPath);
-                throw new Error(`Security violation: File type not allowed.`);
-            }
-
-            // Database insert
-            await client.query(
-                `INSERT INTO files (reverse_share_id, filename, original_name, size, mime_type, storage_path) VALUES ($1, $2, $3, $4, $5, $6)`,
-                [id, uniqueName, safeOriginalName, f.size, f.mimeType, finalPath]
-            );
-        }
-
-        await client.query('COMMIT');
-
-        void invalidatePrezip(pool, SHARE_ZIPS_DIR, 'reverse', id).then(() => triggerPrezip('reverse', id));
-
-        // Notificatie Email
-        if (share.notify_email) {
-            try {
-                const creator = await pool.query('SELECT email FROM users WHERE id = $1', [share.user_id]);
-                if (creator.rows.length > 0) {
-                    const baseUrl = getBaseUrl(config, req);
-                    await sendEmail(creator.rows[0].email, `New Upload in "${share.name}"`,
-                        `<p>There are ${files.length} new files uploaded via your public link.</p>`,
-                        `${baseUrl}/reverse`, 'View Dashboard');
-                }
-            } catch (mailErr) { }
-        }
-
-        res.json({ success: true });
-
-    } catch (e: any) {
-        await client.query('ROLLBACK');
-        console.error("Finalize error:", e);
-        const status = e.message.includes('Virus') ? 400 : 500;
-        res.status(status).json({ error: e.message || 'Fail' });
-    } finally {
-        client.release();
-    }
+apiRouter.post('/public/reverse/:id/finalize', uploadLimiter, (_req, res) => {
+  res.status(410).json({ error: 'Legacy upload endpoint removed; use TUS /api/uploads/tus' });
 });
 
 // --- CLI ---
@@ -5351,6 +6071,47 @@ async function runCLI() {
     }
 }
 
+async function migrateFolderPathSplit(client: PoolClient) {
+    const files = await client.query(
+        `SELECT id, share_id, original_name FROM files
+         WHERE share_id IS NOT NULL AND folder_id IS NULL AND original_name LIKE '%/%'
+         ORDER BY id`
+    );
+    const folderCache = new Map<string, string>();
+
+    const resolveFolder = async (shareId: string, parentId: string | null, name: string): Promise<string> => {
+        const key = `${shareId}\u0000${parentId ?? ''}\u0000${name}`;
+        const cached = folderCache.get(key);
+        if (cached) return cached;
+        const existing = await client.query(
+            `SELECT id FROM share_folders WHERE share_id = $1 AND name = $3 AND parent_folder_id IS NOT DISTINCT FROM $2::uuid`,
+            [shareId, parentId, name]
+        );
+        let folderId: string;
+        if (existing.rows.length > 0) {
+            folderId = existing.rows[0].id;
+        } else {
+            const inserted = await client.query(
+                `INSERT INTO share_folders (share_id, parent_folder_id, name) VALUES ($1, $2, $3) RETURNING id`,
+                [shareId, parentId, name]
+            );
+            folderId = inserted.rows[0].id;
+        }
+        folderCache.set(key, folderId);
+        return folderId;
+    };
+
+    for (const row of files.rows) {
+        const { dirs, base } = splitPathSegments(String(row.original_name));
+        if (!base) continue;
+        let parentId: string | null = null;
+        for (const dir of dirs) {
+            parentId = await resolveFolder(row.share_id, parentId, dir);
+        }
+        await client.query(`UPDATE files SET folder_id = $1, original_name = $2 WHERE id = $3`, [parentId, base, row.id]);
+    }
+}
+
 async function initDB() {
     let retries = 5;
     while (retries > 0) {
@@ -5461,6 +6222,110 @@ async function initDB() {
                     `ALTER TABLE reverse_shares ADD COLUMN IF NOT EXISTS prezip_size BIGINT`,
                     `ALTER TABLE users ADD COLUMN IF NOT EXISTS oidc_groups JSONB`,
                     `ALTER TABLE users ADD COLUMN IF NOT EXISTS oidc_groups_synced_at TIMESTAMPTZ`,
+
+                    // Fase 1: foundation
+                    `CREATE EXTENSION IF NOT EXISTS "pgcrypto"`,
+                    `CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ DEFAULT NOW())`,
+                    `CREATE TABLE IF NOT EXISTS dashboard_collections (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        user_id INTEGER NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        color VARCHAR(32),
+                        icon VARCHAR(64),
+                        created_at TIMESTAMP DEFAULT NOW()
+                    )`,
+                    `CREATE INDEX IF NOT EXISTS idx_dashboard_collections_user ON dashboard_collections(user_id)`,
+                    `CREATE TABLE IF NOT EXISTS pending_file_deletions (
+                        id SERIAL PRIMARY KEY,
+                        storage_path VARCHAR(500) NOT NULL,
+                        created_at TIMESTAMP DEFAULT NOW()
+                    )`,
+                    `DO $$ BEGIN
+                        IF (SELECT character_maximum_length FROM information_schema.columns
+                            WHERE table_schema = current_schema() AND table_name = 'shares' AND column_name = 'id') < 64 THEN
+                            ALTER TABLE shares ALTER COLUMN id TYPE VARCHAR(64);
+                        END IF;
+                    END $$`,
+                    `DO $$ BEGIN
+                        IF (SELECT character_maximum_length FROM information_schema.columns
+                            WHERE table_schema = current_schema() AND table_name = 'reverse_shares' AND column_name = 'id') < 64 THEN
+                            ALTER TABLE reverse_shares ALTER COLUMN id TYPE VARCHAR(64);
+                        END IF;
+                    END $$`,
+                    `DO $$ BEGIN
+                        IF (SELECT character_maximum_length FROM information_schema.columns
+                            WHERE table_schema = current_schema() AND table_name = 'files' AND column_name = 'reverse_share_id') < 64 THEN
+                            ALTER TABLE files ALTER COLUMN reverse_share_id TYPE VARCHAR(64);
+                        END IF;
+                    END $$`,
+                    `DO $$ BEGIN
+                        IF (SELECT character_maximum_length FROM information_schema.columns
+                            WHERE table_schema = current_schema() AND table_name = 'files' AND column_name = 'share_id') < 64 THEN
+                            ALTER TABLE files ALTER COLUMN share_id TYPE VARCHAR(64);
+                        END IF;
+                    END $$`,
+                    `CREATE TABLE IF NOT EXISTS share_folders (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        share_id VARCHAR(64) NOT NULL REFERENCES shares(id) ON DELETE CASCADE ON UPDATE CASCADE,
+                        parent_folder_id UUID REFERENCES share_folders(id) ON DELETE CASCADE,
+                        name VARCHAR(255) NOT NULL,
+                        created_at TIMESTAMP DEFAULT NOW()
+                    )`,
+                    `CREATE INDEX IF NOT EXISTS idx_share_folders_share ON share_folders(share_id)`,
+                    `CREATE INDEX IF NOT EXISTS idx_share_folders_parent ON share_folders(parent_folder_id)`,
+                    `DROP INDEX IF EXISTS uq_share_folders_root_name`,
+                    `DROP INDEX IF EXISTS uq_share_folders_child_name`,
+                    `CREATE UNIQUE INDEX IF NOT EXISTS uq_share_folders_root_name_ci ON share_folders(share_id, lower(name)) WHERE parent_folder_id IS NULL`,
+                    `CREATE UNIQUE INDEX IF NOT EXISTS uq_share_folders_child_name_ci ON share_folders(parent_folder_id, lower(name)) WHERE parent_folder_id IS NOT NULL`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS is_live BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS allow_recipient_uploads BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS view_mode VARCHAR(16) DEFAULT 'auto'`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS strip_exif BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS zip_version INTEGER DEFAULT 0`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS zip_status VARCHAR(16) DEFAULT 'none'`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS collection_id UUID`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS expiration_notified_at TIMESTAMPTZ`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS recipient_max_file_size BIGINT`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS recipient_max_total BIGINT`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS allowed_mime_prefixes TEXT`,
+                    `ALTER TABLE files ADD COLUMN IF NOT EXISTS folder_id UUID REFERENCES share_folders(id) ON DELETE SET NULL`,
+                    `ALTER TABLE files ADD COLUMN IF NOT EXISTS scan_status VARCHAR(16) DEFAULT 'clean'`,
+                    `ALTER TABLE files ADD COLUMN IF NOT EXISTS uploaded_by_recipient BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE files ADD COLUMN IF NOT EXISTS upload_token_jti VARCHAR(64)`,
+                    `ALTER TABLE files ADD COLUMN IF NOT EXISTS scan_updated_at TIMESTAMPTZ`,
+                    `ALTER TABLE files ADD COLUMN IF NOT EXISTS public_id UUID DEFAULT gen_random_uuid()`,
+                    `ALTER TABLE files ADD COLUMN IF NOT EXISTS media_width INTEGER`,
+                    `ALTER TABLE files ADD COLUMN IF NOT EXISTS media_height INTEGER`,
+                    `ALTER TABLE users ADD COLUMN IF NOT EXISTS presets JSONB DEFAULT '[]'::jsonb`,
+                    `CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id)`,
+                    `CREATE UNIQUE INDEX IF NOT EXISTS uq_files_public_id ON files(public_id)`,
+                    `DO $$ BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'shares_capability_mutex') THEN
+                            ALTER TABLE shares ADD CONSTRAINT shares_capability_mutex CHECK (NOT (is_live AND allow_recipient_uploads));
+                        END IF;
+                    END $$`,
+
+                    // Fase 4A: reverse_shares → unified shares
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_email BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS thank_you_message TEXT`,
+                    // Fase 5: webhooks + soft-expiry extend tokens
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS webhook_url TEXT`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_first_view BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_first_download BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_recipient_upload BOOLEAN DEFAULT FALSE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS notify_expiry BOOLEAN DEFAULT TRUE`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS first_viewed_at TIMESTAMPTZ`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS first_downloaded_at TIMESTAMPTZ`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS extend_token_hash VARCHAR(64)`,
+                    `ALTER TABLE shares ADD COLUMN IF NOT EXISTS extend_token_expires_at TIMESTAMPTZ`,
+                    // ON UPDATE CASCADE so renaming a share slug keeps its aliases pointing at it.
+                    `CREATE TABLE IF NOT EXISTS share_id_aliases (
+                        alias_id VARCHAR(64) PRIMARY KEY,
+                        share_id VARCHAR(64) NOT NULL REFERENCES shares(id) ON DELETE CASCADE ON UPDATE CASCADE,
+                        created_at TIMESTAMPTZ DEFAULT NOW()
+                    )`,
+                    `CREATE INDEX IF NOT EXISTS idx_share_id_aliases_share ON share_id_aliases(share_id)`,
+                    `CREATE INDEX IF NOT EXISTS idx_shares_soft_expiry ON shares (expires_at) WHERE expiration_notified_at IS NULL AND expires_at IS NOT NULL`,
                 ];
 
                 for (const fix of schemaFixes) {
@@ -5470,6 +6335,39 @@ async function initDB() {
                         // We loggen alleen een waarschuwing, we laten de app niet crashen hierop
                         console.warn(`⚠️ Auto-fix waarschuwing (niet kritiek): ${migrationErr.message}`);
                     }
+                }
+
+                try {
+                    const migrated = await runDataMigration(pool, '2026_folder_path_split', migrateFolderPathSplit);
+                    if (migrated) console.log('✅ Data migration 2026_folder_path_split applied');
+                } catch (dataMigrErr: any) {
+                    console.warn(`⚠️ Data migration 2026_folder_path_split failed (will retry on next boot): ${dataMigrErr.message}`);
+                }
+
+                // Outbound shares are mutable by default: backfill is_live for non-reverse rows.
+                try {
+                    const migrated = await runDataMigration(pool, '2026_outbound_live_default', async (migClient) => {
+                        await migClient.query(
+                            `UPDATE shares SET is_live = TRUE
+                             WHERE allow_recipient_uploads = FALSE AND is_live = FALSE`
+                        );
+                    });
+                    if (migrated) console.log('✅ Data migration 2026_outbound_live_default applied');
+                } catch (liveMigrErr: any) {
+                    console.warn(`⚠️ Data migration 2026_outbound_live_default failed (will retry on next boot): ${liveMigrErr.message}`);
+                }
+
+                // Fase 4A: fold reverse_shares into shares (allow_recipient_uploads) + alias table for id collisions.
+                try {
+                    let aliasCount = 0;
+                    const migrated = await runDataMigration(pool, REVERSE_TO_SHARES_MIGRATION_ID, async (migClient) => {
+                        const outcome = await migrateReverseSharesToShares(migClient);
+                        aliasCount = outcome.aliases.length;
+                        console.log(`   ↳ ${outcome.migrated} reverse share(s) moved to shares (${aliasCount} id alias(es))`);
+                    });
+                    if (migrated) console.log(`✅ Data migration ${REVERSE_TO_SHARES_MIGRATION_ID} applied`);
+                } catch (reverseMigrErr: any) {
+                    console.warn(`⚠️ Data migration ${REVERSE_TO_SHARES_MIGRATION_ID} failed (will retry on next boot; public reverse API falls back to reverse_shares): ${reverseMigrErr.message}`);
                 }
 
                 try {
@@ -5523,6 +6421,14 @@ async function initDB() {
                 client.release();
             }
 
+            // Re-queue uploads left in pending/scanning by a previous crash/restart
+            try {
+                const requeued = await requeueStaleScans(pool);
+                if (requeued > 0) console.log(`🔁 Re-queued ${requeued} stale upload scan(s) on startup.`);
+            } catch (requeueErr: any) {
+                console.warn(`⚠️ Stale scan requeue (startup) warning: ${requeueErr.message}`);
+            }
+
             // STAP 2: Server Starten
             if (process.argv.length > 2) {
                 await runCLI();
@@ -5572,7 +6478,31 @@ async function initDB() {
                     res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
                     next();
                 }, express.static(SYSTEM_DIR));
-                app.use(express.static(path.join(__dirname, '../../frontend/dist')));
+                // Compress static assets (incl. .wasm) before express.static.
+                app.use(
+                    compression({
+                        filter(req, res) {
+                            if (/\.wasm(\?|$)/i.test(req.url || '')) return true;
+                            return compression.filter(req, res);
+                        },
+                    })
+                );
+                // Vite emits content-hashed assets under /assets — immutable + correct WASM MIME.
+                app.use(
+                    express.static(path.join(__dirname, '../../frontend/dist'), {
+                        setHeaders(res, filePath) {
+                            if (filePath.endsWith('.wasm')) {
+                                res.setHeader('Content-Type', 'application/wasm');
+                            }
+                            if (/[\\/]assets[\\/][^\\/]+-[A-Za-z0-9_-]{8,}\.(js|mjs|css|wasm)$/.test(filePath)) {
+                                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                            }
+                            if (/[\\/]fonts[\\/]/.test(filePath)) {
+                                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                            }
+                        },
+                    })
+                );
 
                 app.get(/(.*)/, publicLimiter, async (req, res) => {
                     try {

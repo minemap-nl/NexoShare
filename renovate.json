@@ -42,6 +42,39 @@
         "backend/package.json"
       ],
       "allowedVersions": "<3"
+    },
+    {
+      "description": "Silurus OOXML is 0.x with frequent breaking changes — pin & manual review only",
+      "matchPackageNames": [
+        "@silurus/ooxml",
+        "@silurus/ooxml-legacy-office",
+        "@silurus/ooxml-opendocument"
+      ],
+      "matchFileNames": [
+        "frontend/package.json"
+      ],
+      "groupName": "silurus-ooxml",
+      "groupSlug": "silurus-ooxml",
+      "automerge": false,
+      "schedule": ["after 8am and before 10am on Saturday"]
+    },
+    {
+      "description": "xlcalc formula engine (Excel browser recalc) — exact pin, no automerge, age gate; review diff for network/fs/eval/scripts",
+      "matchPackageNames": ["xlcalc"],
+      "matchFileNames": ["frontend/package.json"],
+      "groupName": "xlcalc-formula-engine",
+      "groupSlug": "xlcalc-formula-engine",
+      "automerge": false,
+      "minimumReleaseAge": "14 days",
+      "schedule": ["after 8am and before 10am on Saturday"],
+      "commitMessageTopic": "xlcalc",
+      "prBodyNotes": [
+        "Supply-chain review required before merge:",
+        "- Confirm package name is exactly `xlcalc` (not a typo-squat).",
+        "- Diff for new network / fs / `eval` / `new Function` / lifecycle scripts.",
+        "- Keep `execution: 'closures'` only; never add `unsafe-eval` to CSP.",
+        "- Do not import `xlcalc/xlsx`, `xls`, `xlsb`, `pivot`, or `worker` into the recalc chunk."
+      ]
     }
   ]
 }

@@ -10,6 +10,7 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+dist-spike-measure
 *.local
 
 # Editor directories and files
@@ -26,3 +27,7 @@ dist-ssr
 # Snyk local policy/cache
 .snyk
 .dccache
+
+# Generated XLSX spike corpus (run scripts/gen-xlsx-spike-fixtures.mjs)
+public/spike-fixtures/
+

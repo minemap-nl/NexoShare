@@ -91,6 +91,7 @@ Unlike many standard open-source solutions, Nexo Share focuses heavily on securi
   * Passkey support (Face ID, Touch ID, Windows Hello)
   * ClamAV virus scanning (always on for reverse shares; optional for internal shares)
 * **🔑 SSO Support** — OpenID Connect (OIDC) with optional admin groups (authoritative when set; skipped when empty).
+* **📑 Office preview** — In-browser DOCX / XLSX / PPTX (Silurus). Spreadsheet **recalc is session-only** (not saved to the share).
 * **⚙️ Admin Dashboard** — Manage users, global settings, SMTP configuration, and audit logs.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>

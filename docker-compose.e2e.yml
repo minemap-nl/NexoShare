@@ -1,0 +1,41 @@
+# Minimal stack for Playwright against a real image (no ClamAV).
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: nexoshare
+      POSTGRES_PASSWORD: e2e_pass
+      POSTGRES_DB: nexoshare
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U nexoshare -d nexoshare']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  nexoshare:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VITE_EXCEL_RECALC: '1'
+    image: nexoshare-e2e:local
+    ports:
+      - '3000:3000'
+    environment:
+      PORT: 3000
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: nexoshare
+      DB_USER: nexoshare
+      DB_PASSWORD: e2e_pass
+      JWT_SECRET: e2e-jwt-secret-not-for-prod
+      UPLOAD_DIR: /app/backend/uploads
+      APP_URL: http://127.0.0.1:3000
+      ALLOWED_ORIGINS: http://127.0.0.1:3000
+      NODE_ENV: production
+      TZ: UTC
+      # ClamAV optional for this harness — leave unset so scans soft-skip
+      CLAMAV_HOST: ''
+    depends_on:
+      postgres:
+        condition: service_healthy

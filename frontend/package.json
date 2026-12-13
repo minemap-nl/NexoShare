@@ -1,19 +1,28 @@
 {
   "name": "frontend",
   "private": true,
-  "version": "1.07.08",
+  "version": "1.08.00",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:spike": "tsc -b && vite build --mode spike",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "vitest run"
+    "preview:spike": "vite preview --mode spike --host --port 4173",
+    "spike:phone": "bun run build:spike && bun run preview:spike",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "test:e2e:ui": "playwright test --ui",
+    "test:e2e:spike-bench": "playwright test e2e/08-preview-spike-bench.spec.ts"
   },
   "dependencies": {
+    "@aiden0z/pptx-renderer": "^1.4.0",
+    "@silurus/ooxml": "0.91.2",
     "@simplewebauthn/browser": "^14.0.0",
     "@types/prismjs": "^1.26.6",
     "axios": "^1.22.0",
+    "docx-preview": "0.4.1",
     "dompurify": "^3.5.1",
     "jszip": "^3.10.2",
     "lucide-react": "^1.88.0",
@@ -26,6 +35,8 @@
     "react-pdf": "^11.1.0",
     "react-router-dom": "^7.18.7",
     "react-zoom-pan-pinch": "^4.4.0",
+    "tus-js-client": "^4.3.1",
+    "xlcalc": "0.92.0",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "overrides": {
@@ -41,6 +52,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.56.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",

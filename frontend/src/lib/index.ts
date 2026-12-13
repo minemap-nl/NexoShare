@@ -13,3 +13,4 @@ export { computeChunkHash, getBackoffDelay, getUploadErrorMessage, generateUUID 
 export { sortFiles, synthesizeDirectoryItems } from './uploadTree';
 export { traverseFileTree, processHandle } from './uploadFs';
 export { isAllowedBrandingUrl, isValidHttpUrl } from './security';
+export { uploadFileViaTus, resolveTusChunkSize } from './tusUploadClient';

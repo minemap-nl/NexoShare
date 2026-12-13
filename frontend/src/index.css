@@ -1,5 +1,42 @@
 @import "tailwindcss";
 
+/* Self-hosted Plus Jakarta Sans (no fonts.googleapis.com / gstatic egress). */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-Regular.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-Medium.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-SemiBold.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-Bold.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/plus-jakarta-sans/PlusJakartaSans-Italic.woff2") format("woff2");
+}
+
 @theme {
   --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
 
@@ -17,6 +54,46 @@
   --color-primary-950: #042f2e;
 
   --shadow-glow-primary: 0 12px 40px -12px rgba(13, 148, 136, 0.35);
+}
+
+/* Silurus XlsxViewer chrome (sheet tabs + zoom) — Nexo Share dark shell tokens.
+   Silurus reads these from the viewer wrapper via getComputedStyle (inherits). */
+[data-preview-engine="silurus-xlsx"] {
+  --ooxml-xlsx-chrome-background: #18181b;
+  --ooxml-xlsx-chrome-surface: #27272a;
+  --ooxml-xlsx-chrome-surface-muted: #3f3f46;
+  --ooxml-xlsx-chrome-text: #f4f4f5;
+  --ooxml-xlsx-chrome-text-muted: #a1a1aa;
+  --ooxml-xlsx-chrome-border: #3f3f46;
+  --ooxml-xlsx-chrome-selection-background: rgba(13, 148, 136, 0.35);
+  --ooxml-xlsx-chrome-accent: #0d9488;
+  font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+}
+
+/* Recalc spike: hide Silurus built-in validation arrow/panel (misleading; use formula bar). */
+[data-preview-engine="silurus-xlsx"][data-recalc-edit="1"] [data-xlsx-validation-dropdown],
+[data-preview-engine="silurus-xlsx"][data-recalc-edit="1"] [data-xlsx-validation-panel],
+[data-preview-engine="silurus-xlsx"][data-recalc-edit="1"] [data-xlsx-validation-item] {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  opacity: 0 !important;
+}
+
+/* PPTX left thumbnail rail */
+[data-testid="pptx-thumb-strip"] {
+  scrollbar-width: thin;
+  scrollbar-color: #3f3f46 transparent;
+}
+[data-testid="pptx-thumb-strip"]::-webkit-scrollbar {
+  width: 6px;
+}
+[data-testid="pptx-thumb-strip"]::-webkit-scrollbar-thumb {
+  background: #3f3f46;
+  border-radius: 3px;
+}
+[data-testid="pptx-thumb-strip"]::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 @layer base {
@@ -82,7 +159,7 @@
 }
 
 @layer utilities {
-  /** Brand gradient — stops: 3% #23736B, 27% #0BA07D, 46% #14A789, 82% #047A83 */
+  /* Fixed Nexo Share brand gradient (teal family). */
   .bg-gradient-brand {
     background-color: #23736b;
     background-image: linear-gradient(
@@ -96,6 +173,10 @@
     );
     background-repeat: no-repeat;
     background-size: 100% 100%;
+    color: #ffffff !important;
+  }
+  .bg-gradient-brand:hover {
+    filter: brightness(0.97);
   }
   .bg-gradient-brand-tr {
     background-color: #23736b;
@@ -110,8 +191,8 @@
     );
     background-repeat: no-repeat;
     background-size: 100% 100%;
+    color: #ffffff !important;
   }
-
   /* Demo: server-enforced settings — no highlighting (legacy demo UX) */
   .demo-server-locked,
   .demo-server-locked input,

@@ -5,13 +5,20 @@ interface VideoPreviewProps {
     file: File | Blob | string;
 }
 
+function toInlinePreviewUrl(rawUrl: string): string {
+    if (!rawUrl.includes('/shares/') || !rawUrl.includes('/files/') || rawUrl.includes('inline=')) {
+        return rawUrl;
+    }
+    return rawUrl.includes('?') ? `${rawUrl}&inline=1` : `${rawUrl}?inline=1`;
+}
+
 const VideoPreview: React.FC<VideoPreviewProps> = ({ file }) => {
     const [url, setUrl] = useState<string | null>(null);
     const videoRef = useRef<HTMLVideoElement>(null);
 
     useEffect(() => {
         if (typeof file === 'string') {
-            setUrl(file);
+            setUrl(toInlinePreviewUrl(file));
         } else {
             const objectUrl = URL.createObjectURL(file);
             setUrl(objectUrl);

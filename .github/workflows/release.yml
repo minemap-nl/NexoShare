@@ -155,6 +155,8 @@ jobs:
         with:
           context: .
           push: ${{ env.PUSH_IMAGE == 'true' }}
+          build-args: |
+            VITE_EXCEL_RECALC=1
           tags: |
             ghcr.io/${{ env.REPO }}:${{ env.NEW_TAG }}
             ghcr.io/${{ env.REPO }}:latest

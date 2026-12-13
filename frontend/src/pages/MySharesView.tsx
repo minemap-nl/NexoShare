@@ -397,7 +397,16 @@ export function MySharesView({ active }: { active: boolean }) {
                             className="bg-neutral-900 rounded-xl border border-neutral-800 p-4 md:p-6 flex flex-col md:flex-row justify-between items-start gap-4 hover:border-neutral-600 transition duration-300"
                         >
                             <div className="flex-1 min-w-0">
-                                <h3 className="text-lg font-bold tracking-tight text-white md:text-xl flex items-center gap-2 flex-wrap">{s.name} {s.protected && <LockIcon className="w-4 h-4 text-yellow-500" />}</h3>
+                                <h3 className="text-lg font-bold tracking-tight text-white md:text-xl flex items-center gap-2 flex-wrap">
+                                    {s.name}
+                                    {s.protected && <LockIcon className="w-4 h-4 text-yellow-500" />}
+                                    {s.is_live && (
+                                        <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800">Live</span>
+                                    )}
+                                    {s.allow_recipient_uploads && (
+                                        <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-sky-950/60 text-sky-300 border border-sky-800">Reverse</span>
+                                    )}
+                                </h3>
                                 <div className="text-neutral-400 text-xs md:text-sm mt-1 flex gap-2 md:gap-3 flex-wrap">
                                     <span>{s.files?.length || 0} files</span>
                                     <span>•</span>
@@ -444,7 +453,8 @@ export function MySharesView({ active }: { active: boolean }) {
                                 <button
                                     onClick={() => deleteShare(s.id)}
                                     className="p-2 hover:bg-red-500/10 rounded text-red-500 transition"
-                                    title="Delete"
+                                    title="Revoke share"
+                                    aria-label="Revoke share"
                                 >
                                     <Trash2 className="w-5 h-5" />
                                 </button>

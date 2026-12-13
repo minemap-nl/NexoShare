@@ -26,8 +26,14 @@ import { IosPickerNotice } from '../components/ui/IosPickerNotice';
 import { useIosPickerNotice } from '../hooks/useIosPickerNotice';
 
 
-export function GuestUploadPage() {
-    const { id } = useParams();
+/** Reverse (recipient upload) view. Rendered by `/s/:id` (via DownloadPage) with an explicit `id`, or standalone via route params. */
+export function GuestUploadPage({ id: idProp, embedded = false }: { id?: string; embedded?: boolean } = {}) {
+    // `embedded` (used by /embed/:id inside a third-party iframe): compact padding, no Footer, no links out to the app.
+    const pageWrap = embedded
+        ? 'min-h-screen bg-app flex items-center justify-start pt-4 p-3 flex-col'
+        : 'min-h-screen bg-app flex items-center justify-start pt-24 md:pt-32 p-4 flex-col';
+    const params = useParams();
+    const id = idProp ?? params.id;
     const [info, setInfo] = useState<any>(null);
     const [error, setError] = useState<string | null>(null); // State toevoegen
     const [password, setPassword] = useState('');
@@ -289,14 +295,14 @@ export function GuestUploadPage() {
                 </div>
                 <h2 className="heading-panel mb-2">Unavailable</h2>
                 <p className="text-neutral-400">{error}</p>
-                <a href="/" className="mt-6 inline-block text-primary-300 hover:text-white transition text-sm font-medium">Go to home</a>
+                {!embedded && <a href="/" className="mt-6 inline-block text-primary-300 hover:text-white transition text-sm font-medium">Go to home</a>}
             </div>
         </div>
     );
 
-    if (!info) return <div className="min-h-screen bg-app flex items-center justify-start pt-24 md:pt-32 text-white">Loading...</div>;
+    if (!info) return <div className={`${embedded ? 'min-h-screen bg-app flex items-center justify-center text-white' : 'min-h-screen bg-app flex items-center justify-start pt-24 md:pt-32 text-white'}`}>Loading...</div>;
     if (success) return (
-        <div className="min-h-screen bg-app flex items-center justify-start pt-24 md:pt-32 p-4 flex-col">
+        <div className={pageWrap}>
             <div className="bg-neutral-900 p-8 rounded-2xl border border-neutral-800 text-center max-w-md w-full anim-scale mb-8">
                 <Check className="w-16 h-16 text-green-500 mx-auto mb-4" />
                 <h1 className="heading-section">Thanks!</h1>
@@ -309,14 +315,14 @@ export function GuestUploadPage() {
                     </div>
                 )}
             </div>
-            <Footer />
+            {!embedded && <Footer />}
         </div>
     );
 
     return (
-        <div className="min-h-screen bg-app flex items-center justify-start pt-24 md:pt-32 p-4 flex-col">
+        <div className={pageWrap}>
             <GlobalStyles />
-            <div className="bg-neutral-900 p-6 md:p-8 rounded-2xl border border-neutral-800 max-w-lg w-full anim-slide shadow-2xl mb-8">
+            <div className={`bg-neutral-900 ${embedded ? 'p-4' : 'p-6 md:p-8 mb-8'} rounded-2xl border border-neutral-800 max-w-lg w-full anim-slide shadow-2xl`}>
                 <div className="text-center mb-8">
                     <div className="w-16 h-16 bg-primary/20 rounded-2xl flex items-center justify-center mx-auto mb-4"><Upload className="w-8 h-8 text-primary-400" /></div>
                     <h1 className="heading-section">{info.name}</h1>
@@ -495,7 +501,10 @@ export function GuestUploadPage() {
                 onConfirm={confirmNotice}
                 onDismiss={dismissNotice}
             />
-            <Footer />
+            {!embedded && <Footer />}
         </div>
     );
 };
+
+/** Alias used by DownloadPage when a share has the reverse capability. */
+export const GuestUploadView = GuestUploadPage;
