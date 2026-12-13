@@ -15,11 +15,16 @@ COPY shared/src ./shared/src
 # Kopieer package files
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/bun.lock ./
-# Installeer dependencies
-RUN bun install --frozen-lockfile
+# Installeer dependencies (skip lifecycle scripts — supply-chain)
+RUN bun install --frozen-lockfile --ignore-scripts
 
 # Kopieer broncode en bouw
 COPY frontend/ .
+
+# Excel browser recalc is always on in product images (do not ship without this).
+ARG VITE_EXCEL_RECALC=1
+ENV VITE_EXCEL_RECALC=1
+
 RUN bun run build
 
 # ---------------------------------------
@@ -34,7 +39,7 @@ RUN apk update && apk upgrade --no-cache \
 
 # Gedeelde schema's: /app/shared (backend importeert via ../../shared/src), met eigen dependencies
 COPY shared/package.json shared/bun.lock /app/shared/
-RUN cd /app/shared && bun install --frozen-lockfile --production
+RUN cd /app/shared && bun install --frozen-lockfile --production --ignore-scripts
 COPY shared/src /app/shared/src
 
 # Kopieer backend package config + dedupe-script (nodig voor postinstall)
@@ -43,7 +48,7 @@ COPY backend/scripts/dedupe-peculiar.mjs ./scripts/dedupe-peculiar.mjs
 
 # Installeer productie dependencies
 # (sharp: prebuilt musl binaries via @img/sharp-linuxmusl-* optional deps; geen vips-dev nodig)
-RUN bun install --frozen-lockfile --production
+RUN bun install --frozen-lockfile --production --ignore-scripts
 
 # Kopieer broncode (Bun voert TS direct uit, dus geen build stap nodig)
 COPY backend/src ./src

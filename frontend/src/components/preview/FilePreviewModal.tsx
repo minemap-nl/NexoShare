@@ -3,6 +3,7 @@ import { motion } from 'motion/react';
 import { X, Download, FileText, ShieldAlert, ChevronLeft, ChevronRight } from 'lucide-react';
 
 import { getPreviewKind } from '../../lib/previewFileType';
+import { tryConsumePreviewEscape } from '../../lib/preview/previewEscape';
 import {
     LazyImagePreview,
     LazyVideoPreview,
@@ -61,12 +62,26 @@ const FilePreviewModal: React.FC<FilePreviewProps> = ({
         document.body.style.overflow = 'hidden';
         if (modalRef.current) modalRef.current.focus();
 
+        const targetOwnsKeys = (t: EventTarget | null) => {
+            const el = t as HTMLElement | null;
+            if (!el?.closest) return false;
+            if (el.closest('input, textarea, select, [contenteditable="true"]')) return true;
+            if (el.closest('[data-preview-owns-keys]')) return true;
+            return false;
+        };
+
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
+                // Excel recalc (and similar) may consume Esc in stages before close.
+                if (tryConsumePreviewEscape()) return;
                 onClose();
-            } else if (hasNav && e.key === 'ArrowLeft') {
+                return;
+            }
+            // Don't steal arrows from spreadsheet / formula bar / form fields.
+            if (targetOwnsKeys(e.target)) return;
+            if (hasNav && e.key === 'ArrowLeft') {
                 e.preventDefault();
                 onNavigateIndex!(currentIndex! - 1);
             } else if (hasNav && e.key === 'ArrowRight') {
@@ -239,12 +254,21 @@ const FilePreviewModal: React.FC<FilePreviewProps> = ({
             <div
                 className="relative flex flex-1 items-center justify-center overflow-hidden p-3 md:p-8"
                 onTouchStart={(e) => {
-                    if (hasNav && e.touches.length === 1) {
-                        touchStartX.current = e.touches[0].clientX;
+                    if (!hasNav || e.touches.length !== 1) return;
+                    const t = e.target as HTMLElement | null;
+                    if (t?.closest?.('[data-preview-owns-keys], input, textarea, select')) {
+                        touchStartX.current = null;
+                        return;
                     }
+                    touchStartX.current = e.touches[0].clientX;
                 }}
                 onTouchEnd={(e) => {
                     if (!hasNav || touchStartX.current === null || e.changedTouches.length !== 1) return;
+                    const t = e.target as HTMLElement | null;
+                    if (t?.closest?.('[data-preview-owns-keys], input, textarea, select')) {
+                        touchStartX.current = null;
+                        return;
+                    }
                     const dx = e.changedTouches[0].clientX - touchStartX.current;
                     touchStartX.current = null;
                     if (Math.abs(dx) > 64) {

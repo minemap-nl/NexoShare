@@ -50,6 +50,11 @@ email-preview.html
 # Release notes live on GitHub Releases, not in the repo
 RELEASE_NOTES.md
 
+# Personal / local spreadsheet scratch (never commit customer workbooks)
+fixtures/recalc/*.xlsx
+fixtures/recalc/*.xls
+fixtures/recalc/*.xlsm
+
 # Snyk local policy/cache (do not commit)
 .snyk
 **/.snyk

@@ -19,10 +19,11 @@ export type MountSilurusPptxOptions = {
     bytes: ArrayBuffer;
     signal?: AbortSignal;
     limits?: PowerpointPreviewLimits;
-    /** Skip hidden slides (PDF exports may still include them). Default: skip. */
+    /** How to treat authored hidden slides. Default: dim (show darkened). */
     hiddenSlideMode?: 'show' | 'skip' | 'dim';
     onFirstPaint?: (info: { ms: number; slideCount: number }) => void;
     onPartFailure?: (failure: PptxPartFailureInfo) => void;
+    onSlideChange?: (index: number, total: number) => void;
 };
 
 function readHeapMb(): number | undefined {
@@ -51,8 +52,10 @@ export async function mountSilurusPptx(
 ): Promise<
     PreviewEngineControls & {
         slideCount: number;
-        /** Authored hidden slides (skipped in viewer). */
+        /** Authored hidden slides (count). */
         hiddenSlideCount: number;
+        /** True when slide index is authored as hidden. */
+        isHidden: (slideIndex: number) => boolean;
         partFailures: PptxPartFailureInfo[];
         renderThumb: (slideIndex: number, widthPx?: number) => Promise<ImageBitmap | null>;
         scrollToSlide: (index: number) => void;
@@ -91,13 +94,17 @@ export async function mountSilurusPptx(
         const partFailures = mapFailures(presentation.partFailures);
         for (const f of partFailures) opts.onPartFailure?.(f);
 
+        const hiddenFlags: boolean[] = [];
         let hiddenSlideCount = 0;
         for (let i = 0; i < presentation.slideCount; i++) {
+            let hidden = false;
             try {
-                if (presentation.isHidden(i)) hiddenSlideCount += 1;
+                hidden = presentation.isHidden(i);
             } catch {
                 /* ignore */
             }
+            hiddenFlags.push(hidden);
+            if (hidden) hiddenSlideCount += 1;
         }
 
         if (presentation.slideCount > limits.maxSlides) {
@@ -124,7 +131,10 @@ export async function mountSilurusPptx(
                 match: 'rgba(13, 148, 136, 0.35)',
                 active: 'rgba(45, 212, 191, 0.55)',
             },
-            hiddenSlideMode: opts.hiddenSlideMode ?? 'skip',
+            hiddenSlideMode: opts.hiddenSlideMode ?? 'dim',
+            onVisibleSlideChange: (index: number, total: number) => {
+                opts.onSlideChange?.(index, total);
+            },
             onPartFailure: (f) => {
                 const info = {
                     slideIndex: f.slideIndex,
@@ -162,6 +172,7 @@ export async function mountSilurusPptx(
         return {
             slideCount: viewer.slideCount,
             hiddenSlideCount,
+            isHidden: (slideIndex: number) => hiddenFlags[slideIndex] === true,
             partFailures,
             scrollToSlide: (index: number) => viewer.scrollToSlide(index),
             search: async (q: string) => {

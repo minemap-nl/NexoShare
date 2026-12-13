@@ -70,6 +70,32 @@
   font-family: "Plus Jakarta Sans", system-ui, sans-serif;
 }
 
+/* Recalc spike: hide Silurus built-in validation arrow/panel (misleading; use formula bar). */
+[data-preview-engine="silurus-xlsx"][data-recalc-edit="1"] [data-xlsx-validation-dropdown],
+[data-preview-engine="silurus-xlsx"][data-recalc-edit="1"] [data-xlsx-validation-panel],
+[data-preview-engine="silurus-xlsx"][data-recalc-edit="1"] [data-xlsx-validation-item] {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  opacity: 0 !important;
+}
+
+/* PPTX left thumbnail rail */
+[data-testid="pptx-thumb-strip"] {
+  scrollbar-width: thin;
+  scrollbar-color: #3f3f46 transparent;
+}
+[data-testid="pptx-thumb-strip"]::-webkit-scrollbar {
+  width: 6px;
+}
+[data-testid="pptx-thumb-strip"]::-webkit-scrollbar-thumb {
+  background: #3f3f46;
+  border-radius: 3px;
+}
+[data-testid="pptx-thumb-strip"]::-webkit-scrollbar-track {
+  background: transparent;
+}
+
 @layer base {
   html {
     @apply antialiased;

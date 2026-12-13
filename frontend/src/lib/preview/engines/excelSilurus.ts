@@ -14,6 +14,32 @@ export type MountSilurusXlsxOptions = {
     maxCells?: number;
     maxBytes?: number;
     onFirstPaint?: (info: { ms: number }) => void;
+    /** Optional Silurus selection callback (spike recalc). */
+    onSelectionStateChange?: (selection: unknown) => void;
+    /**
+     * Keep existing children until the new viewer has loaded, then swap.
+     * Avoids a black flash on recalc remount.
+     */
+    preserveExisting?: boolean;
+};
+
+export type SilurusXlsxControls = PreviewEngineControls & {
+    viewer: {
+        sheetIndex: number;
+        sheetNames: string[];
+        getScale(): number;
+        setScale(scale: number): void;
+        getViewportOffset(): { x: number; y: number };
+        setViewportOffset(offset: { x: number; y: number }): Promise<void>;
+        goToSheet(index: number): Promise<void>;
+        selectionState: unknown;
+        setSelection(input: unknown): void;
+        setSelectionColor(color: string): void;
+        getCellAt(clientX: number, clientY: number): { row: number; col: number } | null;
+        getCellViewportRect(
+            cell: string | { row: number; col: number }
+        ): { x: number; y: number; width: number; height: number } | null;
+    };
 };
 
 function readHeapMb(): number | undefined {
@@ -21,7 +47,7 @@ function readHeapMb(): number | undefined {
     return mem ? mem.usedJSHeapSize / (1024 * 1024) : undefined;
 }
 
-export async function mountSilurusXlsx(opts: MountSilurusXlsxOptions): Promise<PreviewEngineControls> {
+export async function mountSilurusXlsx(opts: MountSilurusXlsxOptions): Promise<SilurusXlsxControls> {
     const t0 = performance.now();
     const heapCap = opts.heapCapMb ?? EXCEL_HEAP_CAP_MB;
     const maxRows = opts.maxRows ?? EXCEL_MAX_ROWS_DEFAULT;
@@ -39,13 +65,28 @@ export async function mountSilurusXlsx(opts: MountSilurusXlsxOptions): Promise<P
     ]);
     if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-    opts.container.replaceChildren();
+    if (!opts.preserveExisting) {
+        opts.container.replaceChildren();
+    }
+
     const host = document.createElement('div');
     host.style.height = '100%';
     host.style.width = '100%';
     host.style.overflow = 'hidden';
     host.style.background = '#fff';
     host.setAttribute('data-preview-engine', 'silurus-xlsx');
+    if (opts.preserveExisting) {
+        // Cover old sheet until first paint, then reveal (no black flash).
+        const cs = getComputedStyle(opts.container);
+        if (cs.position === 'static' || !cs.position) {
+            opts.container.style.position = 'relative';
+        }
+        host.style.position = 'absolute';
+        host.style.inset = '0';
+        host.style.opacity = '0';
+        host.style.pointerEvents = 'none';
+        host.style.zIndex = '2';
+    }
     opts.container.appendChild(host);
 
     // Chrome theming via CSS vars on the host (see index.css --ooxml-xlsx-chrome-*).
@@ -61,6 +102,9 @@ export async function mountSilurusXlsx(opts: MountSilurusXlsxOptions): Promise<P
             maxCells: opts.maxCells ?? Math.min(2_000_000, maxRows * 64),
         },
         showZoomSlider: true,
+        onSelectionStateChange: opts.onSelectionStateChange
+            ? (sel) => opts.onSelectionStateChange?.(sel)
+            : undefined,
     });
 
     try {
@@ -71,11 +115,17 @@ export async function mountSilurusXlsx(opts: MountSilurusXlsxOptions): Promise<P
         } catch {
             /* ignore */
         }
+        host.remove();
         throw e;
     }
 
     if (opts.signal?.aborted) {
-        viewer.destroy();
+        try {
+            viewer.destroy();
+        } catch {
+            /* ignore */
+        }
+        host.remove();
         throw new DOMException('Aborted', 'AbortError');
     }
 
@@ -86,21 +136,48 @@ export async function mountSilurusXlsx(opts: MountSilurusXlsxOptions): Promise<P
         } catch {
             /* ignore */
         }
+        host.remove();
         throw new Error(
             `Preview stopped: memory reached ${Math.round(heapAfter)} MB (cap ${heapCap} MB). Download the file instead.`
         );
     }
 
+    if (opts.preserveExisting) {
+        host.style.opacity = '1';
+        host.style.pointerEvents = '';
+        // Caller destroys the previous viewer; leave old hosts until then.
+    }
+
     opts.onFirstPaint?.({ ms: Math.round(performance.now() - t0) });
 
     return {
+        viewer: {
+            get sheetIndex() {
+                return viewer.sheetIndex;
+            },
+            get sheetNames() {
+                return viewer.sheetNames;
+            },
+            getScale: () => viewer.getScale(),
+            setScale: (s) => viewer.setScale(s),
+            getViewportOffset: () => viewer.getViewportOffset(),
+            setViewportOffset: (o) => viewer.setViewportOffset(o),
+            goToSheet: (i) => viewer.goToSheet(i),
+            get selectionState() {
+                return viewer.selectionState;
+            },
+            setSelection: (input) => viewer.setSelection(input as never),
+            setSelectionColor: (color) => viewer.setSelectionColor(color),
+            getCellAt: (x, y) => viewer.getCellAt(x, y),
+            getCellViewportRect: (cell) => viewer.getCellViewportRect(cell as never),
+        },
         destroy: () => {
             try {
                 viewer.destroy();
             } catch {
                 /* ignore */
             }
-            opts.container.replaceChildren();
+            host.remove();
         },
     };
 }

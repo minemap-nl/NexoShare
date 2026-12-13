@@ -16,6 +16,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        VITE_EXCEL_RECALC: '1'
     image: nexoshare-e2e:local
     ports:
       - '3000:3000'

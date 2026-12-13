@@ -24,10 +24,17 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: License allowlist
+        run: bun scripts/check-licenses.mjs
+
       - name: Run tests
+        env:
+          VITE_EXCEL_RECALC: '1'
         run: bun run test
 
       - name: Build
+        env:
+          VITE_EXCEL_RECALC: '1'
         run: bun run build
 
   backend:
@@ -46,6 +53,9 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: License allowlist
+        run: bun ../frontend/scripts/check-licenses.mjs --cwd .
 
       - name: Run unit tests
         run: bun run test
