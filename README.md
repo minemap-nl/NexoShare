@@ -8,7 +8,7 @@
   <h1>Nexo Share</h1>
 
   <p>
-    <strong>Self-hosted WeTransfer alternative</strong> — private file sharing, reverse uploads, gallery view, and in-browser Office preview.
+    <strong>Self-hosted WeTransfer alternative</strong> with private file sharing, reverse uploads, gallery view, and in-browser Office preview.
   </p>
 
   <p>
@@ -32,7 +32,7 @@
 </div>
 
 > **First login (change immediately):** `admin@nexoshare.nl` / `admin123`  
-> This default exists only until you create a real admin (or change the password). Do not expose the instance to the internet before rotating it.
+> Change this password before you put the instance on the internet.
 
 <br />
 
@@ -44,35 +44,35 @@
 
 ## Why Nexo Share?
 
-Public transfer services put files on someone else’s cloud. **Nexo Share** runs on your infrastructure so storage, access, retention, and scanning stay under your policies — with a transfer UX teams already understand.
+Public transfer tools store files on someone else's servers. Nexo Share runs on your own stack, so you keep control over storage, access, retention, and scanning.
 
 ## Quick start
 
-**Requirements:** Docker + Docker Compose.
+Needs Docker and Docker Compose.
 
 ```sh
 git clone https://github.com/minemap-nl/nexoshare.git
 cd nexoshare
-cp .env.example .env   # set DB_PASSWORD and JWT_SECRET (DB_PASSWORD is used by app + Postgres)
+cp .env.example .env   # set DB_PASSWORD and JWT_SECRET (same DB_PASSWORD for app + Postgres)
 docker compose up -d
 ```
 
-Open **http://localhost:3000**, sign in with the default admin above, and change the password immediately.
+Open **http://localhost:3000**, log in with the default admin above, and change the password right away.
 
-The repo ships a ready [`docker-compose.yml`](./docker-compose.yml) (app + PostgreSQL + ClamAV) and [`.env.example`](./.env.example). Compose interpolates variables from `.env` for both the app and Postgres.
+[`docker-compose.yml`](./docker-compose.yml) runs the app, PostgreSQL, and ClamAV. Values come from [`.env.example`](./.env.example) / your `.env`.
 
 ### Behind Cloudflare / a reverse proxy
 
-Set `APP_URL` and `ALLOWED_ORIGINS` to your public HTTPS origin (same value is fine for a single host). Align proxy body/upload limits with **Settings → Max file size** and ClamAV `StreamMaxLength`. For passkeys, `RP_ID` / `ORIGIN` default from `APP_URL`; override only if needed.
+Set `APP_URL` and `ALLOWED_ORIGINS` to your public HTTPS origin. Match proxy upload limits with **Settings → Max file size** and ClamAV `StreamMaxLength`. Passkeys use `RP_ID` / `ORIGIN` from `APP_URL` unless you override them.
 
 ### Without ClamAV
 
-ClamAV uses a lot of memory and a long first start (virus definitions). You can omit it for a lighter lab/dev stack:
+ClamAV needs a fair amount of RAM and a slow first start (virus definitions). For a lighter lab setup:
 
 1. Remove the `clamav` service and its `depends_on` entry from `docker-compose.yml`.
-2. Set `CLAMAV_HOST=` (empty) in `.env`. Compose passes that through as `${CLAMAV_HOST-clamav}` (empty stays empty; only unset falls back to `clamav`).
+2. Set `CLAMAV_HOST=` (empty) in `.env`. Compose uses `${CLAMAV_HOST-clamav}` so an empty value stays empty; only an unset value falls back to `clamav`.
 
-**Important:** reverse-share uploads are **fail-closed**. With no scanner (or ClamAV offline) and reverse scanning enforced, **guest uploads are refused**. Internal shares can still work when internal scanning is off in **Settings → Security**. Prefer keeping ClamAV for any public drop-off link.
+**Important:** reverse-share uploads are fail-closed. Without a scanner (or if ClamAV is down) and with reverse scanning on, guest uploads are refused. Internal shares can still work if internal scanning is off under **Settings → Security**. Keep ClamAV if you use public drop-off links.
 
 ## Features
 
@@ -87,10 +87,10 @@ ClamAV uses a lot of memory and a long first start (virus definitions). You can 
 
 ### Security notes
 
-- **2FA** is optional per user unless an admin enables **Require 2FA**.
-- **ClamAV:** always enforced for **reverse** uploads when scanning applies; **internal** shares are optional via settings.
-- **OIDC admin groups:** empty list = skipped; non-empty = authoritative for admin status on login (exact group-name match). Missing IdP groups claim does not mass-demote admins.
-- **Audit logs** record logins, share/file actions, and admin events (auto-prune after ~1 year).
+- **2FA** is optional per user unless an admin turns on **Require 2FA**.
+- **ClamAV** is always enforced for reverse uploads when scanning applies. Internal shares can be optional in settings.
+- **OIDC admin groups:** empty list = skipped; non-empty = source of truth for admin on login (exact group-name match). A missing IdP groups claim does not mass-demote admins.
+- **Audit logs** cover logins, share/file actions, and admin events. Old entries are pruned after about a year.
 
 ## Screenshots
 
@@ -115,17 +115,17 @@ Database dump:
 docker compose exec postgres pg_dump -U nexoshare nexoshare > backup.sql
 ```
 
-Keep `./uploads` (and `./data`) on persistent volumes. See [Backup & Restore](https://nexoshare.nl/docs/backup-restore) and [Production Deployment](https://nexoshare.nl/docs/production-deployment).
+Keep `./uploads` and `./data` on persistent volumes. More detail: [Backup & Restore](https://nexoshare.nl/docs/backup-restore) and [Production Deployment](https://nexoshare.nl/docs/production-deployment).
 
 ## Stack
 
 React · TypeScript · Bun · Express · PostgreSQL · Docker · ClamAV (recommended) · Silurus (Office preview)
 
-## Roadmap (near term)
+## Roadmap
 
-- Stronger first-run admin bootstrap (no fixed `admin123` in production paths)
-- Deeper in-cell spreadsheet editing / mobile recalc UX
-- Continued Office preview fidelity and ops docs
+- Better first-run admin setup (no fixed `admin123` on production paths)
+- More spreadsheet editing / mobile recalc work
+- Office preview and ops docs improvements
 
 ## Contributing
 
@@ -133,7 +133,7 @@ Use the [bug](https://github.com/minemap-nl/nexoshare/issues/new?template=bug_re
 
 ## Security
 
-Report vulnerabilities via [nexoshare.nl/contact](https://nexoshare.nl/contact) or **security@nexoshare.nl** — see [SECURITY.md](./SECURITY.md).
+Use [nexoshare.nl/contact](https://nexoshare.nl/contact) or email **security@nexoshare.nl**. Details in [SECURITY.md](./SECURITY.md).
 
 ## License
 
