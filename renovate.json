@@ -4,7 +4,9 @@
     "config:recommended"
   ],
   "timezone": "Europe/Amsterdam",
-  "schedule": ["after 9am and before 7pm on Saturday"],
+  "schedule": [
+    "after 9am and before 7pm on Saturday"
+  ],
   "rangeStrategy": "bump",
   "semanticCommits": "enabled",
   "semanticCommitType": "chore",
@@ -23,6 +25,11 @@
       "groupSlug": "all-minor-patch",
       "automerge": true,
       "automergeType": "pr"
+    },
+    {
+      "description": "Stay on PostgreSQL 17 until manual DB migration is planned",
+      "matchPackageNames": ["postgres"],
+      "allowedVersions": "<18"
     },
     {
       "description": "Avoid npm EOVERRIDE: do not update packages that are only security overrides in lockstep with conflicting ranges",
