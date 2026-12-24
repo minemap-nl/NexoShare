@@ -33,7 +33,7 @@
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.5.0",
     "node-cron": "^4.6.0",
-    "nodemailer": "^10.6.11",
+    "nodemailer": "^11.1.0",
     "pg": "^8.23.1",
     "qrcode": "^1.5.4",
     "sharp": "^0.35.6",
