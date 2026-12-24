@@ -1,0 +1,56 @@
+name: Sync package-lock.json for Snyk
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "package.json"
+      - "bun.lock"
+      - "backend/package.json"
+      - "backend/bun.lock"
+      - "frontend/package.json"
+      - "frontend/bun.lock"
+      - "shared/package.json"
+      - "shared/bun.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-package-lock
+  cancel-in-progress: false
+
+jobs:
+  sync-lockfile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.LOCKFILE_SYNC_TOKEN }}
+          ref: main
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Regenerate package-lock.json files
+        run: |
+          for dir in . backend frontend shared; do
+            if [ -f "$dir/package-lock.json" ]; then
+              (cd "$dir" && npm install --package-lock-only --ignore-scripts)
+            fi
+          done
+
+      - name: Commit updated package-lock.json files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for dir in . backend frontend shared; do
+            if [ -f "$dir/package-lock.json" ]; then
+              git add "$dir/package-lock.json"
+            fi
+          done
+          git diff --cached --quiet && exit 0
+          git commit -m "chore(deps): sync package-lock.json for Snyk [skip ci]"
+          git pull --rebase origin main
+          git push origin main
