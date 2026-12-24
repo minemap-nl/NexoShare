@@ -23,7 +23,7 @@
         "react-router-dom": "^7.18.8",
         "react-zoom-pan-pinch": "^4.4.0",
         "tus-js-client": "^4.3.1",
-        "xlcalc": "0.92.0",
+        "xlcalc": "0.93.0",
         "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
       },
       "devDependencies": {
@@ -167,7 +167,9 @@
 
     "@oxc-project/types": ["@oxc-project/types@0.164.0", "", {}, "sha512-1JjEcP70HexWwqyVcprAljkmeuPuX455ayiUrqnbXEt3NeN/N0+qxCkln3Gywccyd625TfmrqY3nwoLyKO6r6g=="],
 
-    "@playwright/test": ["@playwright/test@1.66.1", "", { "dependencies": { "playwright": "1.66.1" }, "bin": { "playwright": "cli.js" } }, "sha512-JDVkFvGJAOGyod8pCw6ts/Xz/IWaL0zo9VFLMRwZhrHocq2jEohmLJo1urZBTISHj2OGodaJX9y+O5Jpi85TgA=="],
+    "@oxset/ooxml": ["@oxset/ooxml@0.10.0", "", {}, "sha512-NDtOy1dazU3JrdaZE1w83xY5nbK6TnYHen3kVKpyIZcxrUcX7KxMn+Le0yqCCbv0Z0cqlkTkSpwrJxpu/xBzRg=="],
+
+    "@playwright/test": ["@playwright/test@1.66.0", "", { "dependencies": { "playwright": "1.66.0" }, "bin": { "playwright": "cli.js" } }, "sha512-P+EWb/ZNUIcVi5ohPAEZaNk1udV7Q+aW+AuQ4P2QKKOrU90AGjBL4TV0zZKNTON7KkEX6i7OQJisgwIqfozbAw=="],
 
     "@rolldown/binding-android-arm-eabi": ["@rolldown/binding-android-arm-eabi@1.6.0", "", { "os": "android", "cpu": "arm" }, "sha512-YMjMgmqf/nk+tzo2uKPmggduG4Ep9PU55Q9neFpo1b22ptLEl0+Ojww4pPh9uFaI7En7ylfX/RUh9WU6RBGq6w=="],
 
@@ -787,7 +789,7 @@
 
     "word-wrap": ["word-wrap@1.2.5", "", {}, "sha512-BN22B5eaMMI9UMtjrGd5g5eCYPpCPDUy0FJXbYsaT5zYxjFOckS53SQDE3pWkVoWpHXVb3BrYcEN4Twa55B5cA=="],
 
-    "xlcalc": ["xlcalc@0.92.0", "", {}, "sha512-uoLQi6H+BeiaJJ8do7TTuN1eLwCvL/kS5skFysVsv+NUo6edkDBd7ypyGSCfKcZW6pWGQUvZYP1eUztv5o+YoQ=="],
+    "xlcalc": ["xlcalc@0.93.0", "", { "dependencies": { "@oxset/ooxml": "^0.10.0" } }, "sha512-C4uF/4VB1FXtStW+f3pGGQXuZ18ZuGC7Yj1/F+7BM7kppbmLfLB9bFxQO2S4DH17pNdCXgl+JCpc7JF4hDaPZA=="],
 
     "xlsx": ["xlsx@https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz", { "bin": { "xlsx": "./bin/xlsx.njs" } }, "sha512-oLDq3jw7AcLqKWH2AhCpVTZl8mf6X2YReP+Neh0SJUzV/BdZYjth94tG5toiMB1PPrYtxOCfaoUCkvtuH+3AJA=="],
 
