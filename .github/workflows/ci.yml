@@ -57,5 +57,8 @@ jobs:
       - name: License allowlist
         run: bun ../frontend/scripts/check-licenses.mjs --cwd .
 
+      - name: Typecheck
+        run: bun x tsc --noEmit
+
       - name: Run unit tests
         run: bun run test

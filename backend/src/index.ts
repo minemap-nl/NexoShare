@@ -112,6 +112,11 @@ import { createTusServer, isTusRequestUrl, tusMiddleware } from './lib/tusUpload
 /** Local mirrors of @nexoshare/shared — keeps tsc rootDir inside backend/. */
 type ScanStatus = 'pending' | 'scanning' | 'clean' | 'infected' | 'failed';
 type UploadStatusResponse = { status: ScanStatus };
+
+/** Express v5 types req.params values as `string | string[]`. */
+function getParam(value: string | string[]): string {
+    return Array.isArray(value) ? (value[0] ?? '') : value;
+}
 import {
     isValidSlug,
     slugInvalidReason,
@@ -2036,7 +2041,7 @@ const handleUploadId: RequestHandler = async (req, res, next) => {
         }
 
         // Check of slug al bestaat, TENZIJ we een bestaande share updaten
-        const currentId = authReq.params.id;
+        const currentId = authReq.params.id ? getParam(authReq.params.id) : '';
         if (!currentId || currentId !== slug) {
             if (await isSlugTaken(slug)) {
                 return res.status(409).json({ error: 'Link is already in use.' });
@@ -2044,10 +2049,11 @@ const handleUploadId: RequestHandler = async (req, res, next) => {
         }
         authReq.uploadId = slug;
     } else if (authReq.params.id) {
-        if (!isValidSlug(authReq.params.id)) {
+        const paramId = getParam(authReq.params.id);
+        if (!isValidSlug(paramId)) {
             return res.status(400).json({ error: 'Invalid ID' });
         }
-        authReq.uploadId = authReq.params.id;
+        authReq.uploadId = paramId;
     } else {
         authReq.uploadId = await generateSecureId();
     }
@@ -2155,7 +2161,7 @@ apiRouter.get('/uploads/:fileId/status', uploadLimiter, async (req, res) => {
     const token = verifyShareToken(extractShareToken(req.headers), JWT_SECRET);
     if (!token || token.scope !== 'upload') return deny();
 
-    const fileId = req.params.fileId;
+    const fileId = getParam(req.params.fileId);
     if (!/^\d{1,10}$/.test(fileId)) return deny();
     const fileIdNum = Number(fileId);
     if (!Number.isSafeInteger(fileIdNum) || fileIdNum < 1 || fileIdNum > 2147483647) return deny();
@@ -2438,7 +2444,7 @@ apiRouter.post('/users/:id/2fa/reset', authenticateToken, requireAdmin, async (r
         );
 
         const authReq = req as AuthRequest;
-        await logAudit(authReq.user!.id, '2fa_admin_reset', 'user', req.params.id, req);
+        await logAudit(authReq.user!.id, '2fa_admin_reset', 'user', getParam(req.params.id), req);
 
         res.json({ success: true });
     } catch (e) {
@@ -3752,7 +3758,7 @@ apiRouter.put('/users/:id', authenticateToken, requireAdmin, async (req, res) =>
     if (DEMO_MODE) return res.status(403).json({ error: 'Demo mode: modifying users is disabled.' });
     const authReq = req as AuthRequest;
     const { email, password, name, is_admin } = authReq.body;
-    const targetId = authReq.params.id;
+    const targetId = getParam(authReq.params.id);
 
     // Voorkom dat een admin zichzelf degradeert
     if (parseInt(targetId) === authReq.user!.id && is_admin === false) {
@@ -3797,7 +3803,7 @@ apiRouter.put('/users/:id', authenticateToken, requireAdmin, async (req, res) =>
 // ADMIN - Delete User
 apiRouter.delete('/users/:id', authenticateToken, requireAdmin, async (req, res) => {
     if (DEMO_MODE) return res.status(403).json({ error: 'Demo mode: deleting users is disabled.' });
-    const userId = req.params.id;
+    const userId = getParam(req.params.id);
     const authReq = req as AuthRequest;
 
     // Prevent self-delete via admin panel
@@ -4107,7 +4113,7 @@ apiRouter.post('/shares/:id/chunk', authenticateToken, uploadLimiter, (_req, res
 
 // STAP 3: Finalize (Verplaatsen, Scannen, Database, Email)
 apiRouter.post('/shares/:id/finalize', authenticateToken, uploadLimiter, async (req, res) => {
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     const authReq = req as AuthRequest;
 
     // Security: Validate ID format
@@ -4209,7 +4215,7 @@ apiRouter.put('/shares/:id', authenticateToken, uploadLimiter, verifyShareOwners
     let renamedDirTo: string | null = null;
     try {
         const { name, password, customSlug, remove_password } = authReq.body;
-        const currentId = authReq.params.id;
+        const currentId = getParam(authReq.params.id);
 
         const ownerRes = await client.query('SELECT user_id, is_live, allow_recipient_uploads, strip_exif FROM shares WHERE id = $1', [currentId]);
         const ownership = evaluateShareOwnership(ownerRes.rows[0], authReq.user!.id);
@@ -4470,7 +4476,7 @@ apiRouter.put('/shares/:id', authenticateToken, uploadLimiter, verifyShareOwners
 // Fase 4B: toggle share capabilities (is_live). Mutex with allow_recipient_uploads is enforced here and by the DB CHECK.
 apiRouter.patch('/shares/:id/capabilities', authenticateToken, uploadLimiter, async (req, res) => {
     const authReq = req as AuthRequest;
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
     try {
         const cfg = await getConfig();
@@ -4523,7 +4529,7 @@ apiRouter.get('/admin/shares', authenticateToken, requireAdmin, async (req, res)
 apiRouter.delete('/admin/shares/:id', authenticateToken, requireAdmin, async (req, res) => {
     if (DEMO_MODE) return res.status(403).json({ error: 'Admin share management is disabled in demo mode.' });
     const authReq = req as AuthRequest;
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid Share ID format' });
     try {
         const row = await pool.query('SELECT id, user_id, is_live, allow_recipient_uploads FROM shares WHERE id = $1', [id]);
@@ -4623,7 +4629,7 @@ apiRouter.get('/shares/:id/download', downloadLimiter, async (req, res) => {
 
     try {
         const config = await getConfig();
-        const { id } = req.params;
+        const id = getParam(req.params.id);
         const dlCookieName = `dl_${id}`; // Cookie voor teller
         const authCookieName = `share_auth_${id}`; // Cookie voor beveiliging
         const cookies = parseCookies(req);
@@ -4796,23 +4802,24 @@ apiRouter.get('/shares/:id/download', downloadLimiter, async (req, res) => {
 
 apiRouter.delete('/shares/:id', authenticateToken, uploadLimiter, async (req, res) => {
     const authReq = req as AuthRequest;
-    const share = await pool.query('SELECT id FROM shares WHERE id = $1 AND user_id = $2', [authReq.params.id, authReq.user!.id]);
+    const shareId = getParam(authReq.params.id);
+    const share = await pool.query('SELECT id FROM shares WHERE id = $1 AND user_id = $2', [shareId, authReq.user!.id]);
 
     if (share.rows.length > 0) {
-        clearUploadSessionKeys(authReq.params.id);
-        await unlinkTempPartFilesForShare(authReq.params.id);
-        cancelScheduledZipRebuild(authReq.params.id);
-        await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', authReq.params.id);
+        clearUploadSessionKeys(shareId);
+        await unlinkTempPartFilesForShare(shareId);
+        cancelScheduledZipRebuild(shareId);
+        await invalidatePrezip(pool, SHARE_ZIPS_DIR, 'share', shareId);
         // EERST proberen bestanden te verwijderen
         try {
-            await fs.rm(path.join(UPLOAD_DIR, authReq.params.id), { recursive: true, force: true });
+            await fs.rm(path.join(UPLOAD_DIR, shareId), { recursive: true, force: true });
         } catch (e: any) {
-            console.error('⚠️ Couldn\'t delete files for', authReq.params.id, e.message);
+            console.error('⚠️ Couldn\'t delete files for', shareId, e.message);
             // We gaan wel door met DB verwijderen, anders blijft de share 'hangen' in de UI
         }
 
-        await logAudit(authReq.user!.id, 'share_deleted', 'share', authReq.params.id, req);
-        await pool.query('DELETE FROM shares WHERE id = $1', [authReq.params.id]);
+        await logAudit(authReq.user!.id, 'share_deleted', 'share', shareId, req);
+        await pool.query('DELETE FROM shares WHERE id = $1', [shareId]);
         res.json({ success: true });
     } else {
         res.status(404).json({ error: 'Not found' });
@@ -4821,7 +4828,8 @@ apiRouter.delete('/shares/:id', authenticateToken, uploadLimiter, async (req, re
 
 apiRouter.delete('/shares/:id/files/:fileId', authenticateToken, uploadLimiter, async (req, res) => {
     const authReq = req as AuthRequest;
-    const { id, fileId } = req.params;
+    const id = getParam(req.params.id);
+    const fileId = getParam(req.params.fileId);
     if (!isValidId(id) || !isValidPgInt4Id(fileId)) {
         return res.status(404).json({ error: 'Not found' });
     }
@@ -4886,7 +4894,7 @@ apiRouter.delete('/shares/:id/files/:fileId', authenticateToken, uploadLimiter, 
 
 apiRouter.delete('/shares/:id/folder', authenticateToken, uploadLimiter, async (req, res) => {
     const authReq = req as AuthRequest;
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     const folderPath = (req.query.path as string | undefined)?.replace(/^\/+|\/+$/g, '');
     const folderIdParam = req.query.folderId as string | undefined;
 
@@ -5271,7 +5279,7 @@ apiRouter.get('/reverse', authenticateToken, async (req, res) => {
 
 apiRouter.delete('/reverse/:id', authenticateToken, async (req, res) => {
     const authReq = req as AuthRequest;
-    const { id } = authReq.params;
+    const id = getParam(authReq.params.id);
     const userId = authReq.user!.id;
     const unified = await pool.query(
         'SELECT id FROM shares WHERE id = $1 AND user_id = $2 AND allow_recipient_uploads = TRUE',
@@ -5489,7 +5497,7 @@ apiRouter.get('/reverse/:id/download', authenticateToken, downloadLimiter, async
         }
 
         // Audit log voor eigenaar download
-        await logAudit(authReq.user!.id, 'reverse_download_zip', 'reverse_share', req.params.id, req);
+        await logAudit(authReq.user!.id, 'reverse_download_zip', 'reverse_share', getParam(req.params.id), req);
 
         await archive.finalize();
 
@@ -5504,12 +5512,13 @@ const publicLimiter = createRateLimiter(60 * 1000, 100, "Too many requests");
 
 // PUBLIC
 apiRouter.get('/public/shares/:id', publicLimiter, async (req, res) => {
+    const publicId = getParam(req.params.id);
     // Canonical id: real share id, otherwise an alias created by the reverse→shares migration.
-    const canonicalId = await resolveShareId(req.params.id);
+    const canonicalId = await resolveShareId(publicId);
 
     if (!canonicalId) {
         // Safety net: reverse share not migrated yet (or migration failed) → same blind-drop payload.
-        const legacy = await loadReverseTarget(pool, req.params.id);
+        const legacy = await loadReverseTarget(pool, publicId);
         if (!legacy) return res.status(404).json({ error: 'Not found' });
         if (legacy.row.expires_at && new Date() > new Date(legacy.row.expires_at)) return res.status(410).json({ error: 'Expired' });
         const cfg = await getConfig();
@@ -6134,7 +6143,7 @@ apiRouter.get('/shares/:id/files/:fileId/thumbnail', thumbnailLimiter, async (re
 
 // GUEST UPLOAD
 apiRouter.get('/public/reverse/:id', async (req, res) => {
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid link ID format' });
     // Unified shares first (alias-aware), legacy reverse_shares as fallback.
     const target = await loadReverseTarget(pool, id);
@@ -6157,7 +6166,7 @@ apiRouter.get('/public/reverse/:id', async (req, res) => {
 // Old `/r/:id` links that collided with a share id resolve through share_id_aliases.
 // The frontend /r/:id redirect calls this to learn the canonical `/s/:id`.
 apiRouter.get('/public/reverse/:id/resolve', publicLimiter, async (req, res) => {
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid link ID format' });
     const target = await loadReverseTarget(pool, id);
     if (target) return res.json({ id: target.id });
@@ -6168,7 +6177,7 @@ apiRouter.get('/public/reverse/:id/resolve', publicLimiter, async (req, res) => 
 });
 
 apiRouter.post('/public/reverse/:id/verify', loginLimiter, async (req, res) => {
-    const { id: publicId } = req.params;
+    const publicId = getParam(req.params.id);
     if (!isValidId(publicId)) return res.status(400).json({ error: 'Invalid link ID format' });
     const target = await loadReverseTarget(pool, publicId);
     if (!target) return res.status(404).json({ error: 'Not found' });
@@ -6195,7 +6204,7 @@ apiRouter.post('/public/reverse/:id/verify', loginLimiter, async (req, res) => {
 
 /** Cookie-loze upload token for reverse/unified shares (open or after password). */
 apiRouter.post('/public/shares/:id/upload-token', loginLimiter, async (req, res) => {
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid link ID format' });
 
     try {
