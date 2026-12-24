@@ -11,24 +11,109 @@
   "semanticCommits": "enabled",
   "semanticCommitType": "chore",
   "semanticCommitScope": "deps",
+  "ignoreUnstable": true,
+  "lockFileMaintenance": {
+    "enabled": false
+  },
+  "npm": {
+    "enabled": false
+  },
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": [
+      "security"
+    ],
+    "schedule": [
+      "at any time"
+    ],
+    "semanticCommitType": "fix",
+    "semanticCommitScope": "deps",
+    "automerge": true,
+    "automergeType": "pr"
+  },
   "packageRules": [
     {
-      "description": "Weekly bundled minor/patch PR; automerge after CI",
-      "matchUpdateTypes": ["minor", "patch"],
+      "description": "Safe weekly runtime patch & Docker digest updates: automerge after CI",
       "matchFileNames": [
-        "frontend/package.json",
+        "package.json",
         "backend/package.json",
+        "frontend/package.json",
         "shared/package.json",
-        "package.json"
+        "**/Dockerfile*"
       ],
-      "groupName": "all non-major dependencies",
-      "groupSlug": "all-minor-patch",
+      "matchDepTypes": [
+        "dependencies",
+        "overrides",
+        "final",
+        "stage"
+      ],
+      "matchUpdateTypes": [
+        "patch",
+        "digest"
+      ],
+      "groupName": "runtime & docker patches",
+      "groupSlug": "runtime-patches",
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps-runtime",
       "automerge": true,
       "automergeType": "pr"
     },
     {
+      "description": "Weekly devDependencies and GitHub Actions minor/patch updates: automerge after CI",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest"
+      ],
+      "matchDepTypes": [
+        "devDependencies",
+        "action"
+      ],
+      "groupName": "dev & tooling dependencies",
+      "groupSlug": "dev-tooling",
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps-dev",
+      "automerge": true,
+      "automergeType": "pr"
+    },
+    {
+      "description": "Runtime minor updates require quick manual PR review before merging",
+      "matchFileNames": [
+        "package.json",
+        "backend/package.json",
+        "frontend/package.json",
+        "shared/package.json"
+      ],
+      "matchDepTypes": [
+        "dependencies",
+        "overrides"
+      ],
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "groupName": "runtime minor dependencies",
+      "groupSlug": "runtime-minor",
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps-minor",
+      "automerge": false
+    },
+    {
+      "description": "Group major GitHub Actions updates into one manual PR",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": "github-actions (major)",
+      "groupSlug": "github-actions-major",
+      "automerge": false
+    },
+    {
       "description": "Stay on PostgreSQL 17 until manual DB migration is planned",
-      "matchPackageNames": ["postgres"],
+      "matchPackageNames": [
+        "postgres"
+      ],
       "allowedVersions": "<18"
     },
     {
@@ -67,8 +152,12 @@
     },
     {
       "description": "xlcalc formula engine (Excel browser recalc) — exact pin, no automerge, age gate; review diff for network/fs/eval/scripts",
-      "matchPackageNames": ["xlcalc"],
-      "matchFileNames": ["frontend/package.json"],
+      "matchPackageNames": [
+        "xlcalc"
+      ],
+      "matchFileNames": [
+        "frontend/package.json"
+      ],
       "groupName": "xlcalc-formula-engine",
       "groupSlug": "xlcalc-formula-engine",
       "automerge": false,
