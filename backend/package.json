@@ -19,11 +19,11 @@
   "type": "commonjs",
   "dependencies": {
     "@peculiar/asn1-schema": "2.11.1",
-    "@simplewebauthn/server": "^14.1.0",
+    "@simplewebauthn/server": "^14.2.1",
     "@tus/file-store": "^2.1.2",
     "@tus/server": "^2.4.7",
     "archiver": "^8.0.0",
-    "axios": "^1.22.0",
+    "axios": "^1.23.0",
     "clamscan": "^2.4.0",
     "compression": "^1.8.2",
     "cors": "^2.8.6",
