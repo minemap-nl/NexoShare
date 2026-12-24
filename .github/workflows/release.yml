@@ -12,6 +12,7 @@ on:
         default: dry-run-build
         type: choice
         options:
+          - release
           - dry-run-build
           - rebuild-existing-tag
       tag:
@@ -27,19 +28,17 @@ permissions:
 jobs:
   version-and-build:
     runs-on: ubuntu-latest
-    # Push: alleen Renovate/dependency-commits. Handmatig: workflow_dispatch.
+    # Push: alleen dependency-commits, ook na handmatig mergen (deps, deps-dev, deps-runtime, deps-minor).
     if: >
       github.event_name == 'workflow_dispatch' ||
-      (
-        github.event_name == 'push' &&
-        (
-          github.actor == 'renovate[bot]' ||
-          github.actor == 'renovate-bot' ||
-          startsWith(github.event.head_commit.message, 'chore(deps)') ||
-          startsWith(github.event.head_commit.message, 'fix(deps)') ||
-          contains(github.event.head_commit.message, 'renovate')
-        )
-      )
+      startsWith(github.event.head_commit.message, 'chore(deps') ||
+      startsWith(github.event.head_commit.message, 'fix(deps')
+    # Voorkomt dat twee merges kort na elkaar hetzelfde versienummer pakken.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    env:
+      IS_RELEASE: ${{ github.event_name == 'push' || (inputs.mode == 'release' && github.ref == 'refs/heads/main') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -57,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+          if [ "${IS_RELEASE}" != "true" ]; then
             if [ "${INPUT_MODE}" = "rebuild-existing-tag" ]; then
               if ! printf '%s' "${INPUT_TAG}" | grep -Eq '^v?\.?[0-9]+\.[0-9]+\.[0-9]+$'; then
                 echo "Ongeldige tag: ${INPUT_TAG}" >&2
@@ -67,12 +66,9 @@ jobs:
               NEW_TAG="${NEW_TAG#v}"
               NEW_TAG="${NEW_TAG#.}"
               NEW_TAG="v${NEW_TAG}"
-              WITHOUT_V="${NEW_TAG#v}"
-              NEW_VERSION="${WITHOUT_V}"
               echo "Handmatige rebuild van bestaande tag: $NEW_TAG"
             else
               NEW_TAG="test-build"
-              NEW_VERSION="0.0.0-test"
               echo "Dry-run build (geen push naar GHCR)"
             fi
           else
@@ -95,54 +91,16 @@ jobs:
             PATCH=$((PATCH + 1))
 
             NEW_TAG=$(printf "v%d.%02d.%02d" "$MAJOR" "$FEATURE" "$PATCH")
-            NEW_VERSION=$(printf "%d.%02d.%02d" "$MAJOR" "$FEATURE" "$PATCH")
             echo "Nieuwe dependency-release tag: $NEW_TAG"
           fi
 
           echo "NEW_TAG=$NEW_TAG" >> "$GITHUB_ENV"
-          echo "NEW_VERSION=$NEW_VERSION" >> "$GITHUB_ENV"
 
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_MODE}" = "dry-run-build" ]; then
             echo "PUSH_IMAGE=false" >> "$GITHUB_ENV"
           else
             echo "PUSH_IMAGE=true" >> "$GITHUB_ENV"
           fi
-
-      - name: Sync package.json versions
-        if: github.event_name == 'push'
-        run: |
-          set -euo pipefail
-          for pkg in frontend/package.json backend/package.json; do
-            if [ -f "$pkg" ]; then
-              tmp=$(mktemp)
-              jq --arg v "$NEW_VERSION" '.version = $v' "$pkg" > "$tmp"
-              mv "$tmp" "$pkg"
-            fi
-          done
-
-      - name: Commit version bump (if changed)
-        if: github.event_name == 'push'
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add frontend/package.json backend/package.json
-          if git diff --staged --quiet; then
-            echo "Geen version-wijzigingen om te committen"
-          else
-            git commit -m "chore(release): ${NEW_TAG}"
-            git push
-          fi
-
-      - name: Genereer GitHub Release
-        if: github.event_name == 'push'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${NEW_TAG}" \
-            --generate-notes \
-            --title "Nexo Share ${NEW_TAG}" \
-            --notes "Automatic dependency update release (${NEW_TAG})."
 
       - name: Log in to GHCR
         if: env.PUSH_IMAGE == 'true'
@@ -167,7 +125,19 @@ jobs:
             VITE_EXCEL_RECALC=1
           tags: |
             ghcr.io/${{ env.REPO }}:${{ env.NEW_TAG }}
-            ghcr.io/${{ env.REPO }}:latest
+            ${{ env.IS_RELEASE == 'true' && format('ghcr.io/{0}:latest', env.REPO) || '' }}
+
+      # Pas na een geslaagde build: zo ontstaat er nooit een tag zonder image.
+      - name: Genereer GitHub Release
+        if: env.IS_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${NEW_TAG}" \
+            --target "${GITHUB_SHA}" \
+            --title "Nexo Share ${NEW_TAG}" \
+            --notes "Automatic dependency update release (${NEW_TAG})." \
+            --generate-notes
 
       # New GHCR packages are private by default — anonymous `podman pull` / `docker pull` fails with 401.
       - name: Make GHCR package public
