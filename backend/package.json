@@ -20,8 +20,8 @@
   "dependencies": {
     "@peculiar/asn1-schema": "2.11.1",
     "@simplewebauthn/server": "^14.2.1",
-    "@tus/file-store": "^2.1.2",
-    "@tus/server": "^2.4.7",
+    "@tus/file-store": "^2.1.4",
+    "@tus/server": "^2.4.9",
     "archiver": "^8.0.0",
     "axios": "^1.23.0",
     "clamscan": "^2.4.0",
@@ -32,7 +32,7 @@
     "express-rate-limit": "^8.7.6",
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.5.0",
-    "node-cron": "^4.6.1",
+    "node-cron": "^4.6.2",
     "nodemailer": "^11.1.0",
     "pg": "^8.23.1",
     "qrcode": "^1.5.4",
@@ -51,7 +51,7 @@
     "qs": "^6.17.2",
     "body-parser": "^2.4.0",
     "follow-redirects": "^1.16.3",
-    "minimatch": "^11.0.22",
+    "minimatch": "^11.0.27",
     "ip-address": "^10.7.4",
     "proxy-addr": "^2.0.8"
   },
